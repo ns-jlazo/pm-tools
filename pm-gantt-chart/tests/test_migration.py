@@ -6,8 +6,12 @@ from sqlalchemy import create_engine, inspect, text
 
 from app.main import (
     _migrate_deliverable_rename,
+    _migrate_created_at,
     _migrate_example_flag,
+    _migrate_jira_label,
     _migrate_release_date,
+    _migrate_release_status,
+    _migrate_releases,
 )
 
 
@@ -319,3 +323,213 @@ class ReleaseDateMigrationTests(unittest.TestCase):
         _migrate_release_date(self.engine)  # must not raise
 
         self.assertEqual(set(inspect(self.engine).get_table_names()), set())
+
+
+class JiraLabelMigrationTests(unittest.TestCase):
+    """`deliverables.jira_label*` columns are added in place, all nullable."""
+
+    _COLUMNS = {
+        "jira_label",
+        "jira_label_project_key",
+        "jira_label_from",
+        "jira_label_to",
+    }
+
+    def setUp(self) -> None:
+        self.engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}
+        )
+        with self.engine.begin() as connection:
+            connection.execute(
+                text("CREATE TABLE deliverables (id INTEGER PRIMARY KEY, title VARCHAR(200))")
+            )
+            connection.execute(text("INSERT INTO deliverables VALUES (1, 'Login')"))
+
+    def tearDown(self) -> None:
+        self.engine.dispose()
+
+    def _columns(self) -> set:
+        return {c["name"] for c in inspect(self.engine).get_columns("deliverables")}
+
+    def test_adds_nullable_columns_and_keeps_rows_null(self) -> None:
+        _migrate_jira_label(self.engine)
+
+        self.assertTrue(self._COLUMNS <= self._columns())
+        with self.engine.begin() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT title, jira_label, jira_label_project_key, "
+                    "jira_label_from, jira_label_to FROM deliverables"
+                )
+            ).one()
+        self.assertEqual(tuple(row), ("Login", None, None, None, None))
+
+    def test_second_run_is_a_no_op(self) -> None:
+        _migrate_jira_label(self.engine)
+        with self.engine.begin() as connection:
+            connection.execute(text("UPDATE deliverables SET jira_label = 'feat-x'"))
+
+        _migrate_jira_label(self.engine)  # must not raise or reset the value
+
+        with self.engine.begin() as connection:
+            stored = connection.execute(text("SELECT jira_label FROM deliverables")).scalar_one()
+        self.assertEqual(stored, "feat-x")
+
+    def test_no_ops_when_deliverables_table_is_absent(self) -> None:
+        with self.engine.begin() as connection:
+            connection.execute(text("DROP TABLE deliverables"))
+
+        _migrate_jira_label(self.engine)  # must not raise
+
+        self.assertEqual(set(inspect(self.engine).get_table_names()), set())
+
+
+class ReleasesMigrationTests(unittest.TestCase):
+    """Existing data moves into one default release per workspace."""
+
+    def setUp(self) -> None:
+        self.engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}
+        )
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE TABLE projects (id INTEGER PRIMARY KEY, name VARCHAR(160) "
+                    "NOT NULL, description TEXT NOT NULL, color VARCHAR(20) NOT NULL, "
+                    "is_example BOOLEAN NOT NULL DEFAULT 0, release_date DATE)"
+                )
+            )
+            connection.execute(
+                text(
+                    "CREATE TABLE deliverables (id INTEGER PRIMARY KEY, "
+                    "project_id INTEGER NOT NULL)"
+                )
+            )
+            connection.execute(
+                text(
+                    "CREATE TABLE project_key_dates (id INTEGER PRIMARY KEY, "
+                    "project_id INTEGER NOT NULL)"
+                )
+            )
+            connection.execute(
+                text("INSERT INTO projects VALUES (1, 'A', '', '#000', 0, '2026-09-01')")
+            )
+            connection.execute(
+                text("INSERT INTO projects VALUES (2, 'B', '', '#000', 0, NULL)")
+            )
+            connection.execute(text("INSERT INTO deliverables VALUES (1, 1), (2, 2)"))
+            connection.execute(text("INSERT INTO project_key_dates VALUES (1, 1)"))
+
+    def tearDown(self) -> None:
+        self.engine.dispose()
+
+    def test_backfills_a_default_release_per_workspace(self) -> None:
+        _migrate_releases(self.engine)
+
+        with self.engine.begin() as connection:
+            releases = connection.execute(
+                text("SELECT id, project_id, name, release_date FROM releases ORDER BY id")
+            ).all()
+            owners = connection.execute(
+                text(
+                    "SELECT d.id, r.project_id = d.project_id FROM deliverables d "
+                    "JOIN releases r ON r.id = d.release_id ORDER BY d.id"
+                )
+            ).all()
+            key_dates = connection.execute(
+                text("SELECT release_id FROM project_key_dates")
+            ).all()
+            status = connection.execute(text("SELECT status FROM projects")).all()
+        self.assertEqual([(r[1], r[2], r[3]) for r in releases],
+                         [(1, "Release 1", "2026-09-01"), (2, "Release 1", None)])
+        self.assertEqual([tuple(o) for o in owners], [(1, 1), (2, 1)])
+        self.assertEqual([k[0] for k in key_dates], [releases[0][0]])
+        self.assertEqual([s[0] for s in status], ["active", "active"])
+
+    def test_is_idempotent(self) -> None:
+        _migrate_releases(self.engine)
+        _migrate_releases(self.engine)
+
+        with self.engine.begin() as connection:
+            count = connection.execute(text("SELECT COUNT(*) FROM releases")).scalar()
+        self.assertEqual(count, 2)
+
+class MigrateCreatedAtTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}
+        )
+        with self.engine.begin() as connection:
+            connection.execute(text(_LEGACY_DDL[0]))
+            connection.execute(text("INSERT INTO projects VALUES (1, 'Alpha', '', '#0f766e')"))
+            connection.execute(text("INSERT INTO projects VALUES (2, 'Beta', '', '#0f766e')"))
+
+    def tearDown(self) -> None:
+        self.engine.dispose()
+
+    def _stamps(self) -> list:
+        with self.engine.begin() as connection:
+            return [r[0] for r in connection.execute(text("SELECT created_at FROM projects ORDER BY id"))]
+
+    def test_backfills_existing_rows_with_the_migration_time(self) -> None:
+        _migrate_created_at(self.engine)
+
+        stamps = self._stamps()
+        self.assertEqual(len(stamps), 2)
+        self.assertTrue(all(stamps))
+        self.assertEqual(stamps[0], stamps[1])
+
+    def test_second_run_is_a_no_op(self) -> None:
+        _migrate_created_at(self.engine)
+        with self.engine.begin() as connection:
+            connection.execute(text("UPDATE projects SET created_at = '2020-01-01 00:00:00'"))
+
+        _migrate_created_at(self.engine)
+
+        self.assertEqual(self._stamps(), ["2020-01-01 00:00:00"] * 2)
+
+    def test_no_ops_when_projects_table_is_absent(self) -> None:
+        engine = create_engine("sqlite:///:memory:")
+        _migrate_created_at(engine)  # must not raise
+        self.assertEqual(set(inspect(engine).get_table_names()), set())
+        engine.dispose()
+
+
+
+class ReleaseStatusMigrationTests(unittest.TestCase):
+    """Existing releases gain a status and start out planned."""
+
+    def setUp(self) -> None:
+        self.engine = create_engine("sqlite:///:memory:")
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE TABLE releases (id INTEGER PRIMARY KEY, "
+                    "project_id INTEGER NOT NULL, name VARCHAR(160) NOT NULL)"
+                )
+            )
+            connection.execute(text("INSERT INTO releases VALUES (1, 1, '1.0')"))
+
+    def tearDown(self) -> None:
+        self.engine.dispose()
+
+    def _statuses(self):
+        with self.engine.begin() as connection:
+            return [r[0] for r in connection.execute(text("SELECT status FROM releases"))]
+
+    def test_adds_status_defaulting_to_planned(self) -> None:
+        _migrate_release_status(self.engine)
+        self.assertEqual(self._statuses(), ["planned"])
+
+    def test_second_run_is_a_no_op(self) -> None:
+        _migrate_release_status(self.engine)
+        with self.engine.begin() as connection:
+            connection.execute(text("UPDATE releases SET status = 'at_risk'"))
+        _migrate_release_status(self.engine)
+        self.assertEqual(self._statuses(), ["at_risk"])
+
+    def test_no_ops_when_releases_table_is_absent(self) -> None:
+        engine = create_engine("sqlite:///:memory:")
+        _migrate_release_status(engine)  # must not raise
+        self.assertEqual(set(inspect(engine).get_table_names()), set())
+        engine.dispose()

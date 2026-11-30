@@ -1,0 +1,136 @@
+name: Release pm-gantt-chart
+
+# Manual only. This runner holds access to production data, so there are no
+# pull_request / push triggers. See pm-gantt-chart/RELEASING.md.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag, e.g. v2.1.0 (must equal the version in app/main.py)"
+        required: true
+        type: string
+      dry_run:
+        description: "Validate + rehearse the migration on a DB copy only (no tag, no deploy)"
+        required: true
+        type: boolean
+        default: true
+      skip_deploy:
+        description: "Create the tag/release but do not deploy to this host"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: pm-gantt-chart-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  APP_DIR: /home/jlazo/workspace/pm-tools/pm-gantt-chart
+  BACKUP_DIR: /home/jlazo/backups/pm-gantt-chart
+  SERVICE: pm-gantt-chart.service
+  PORT: "8765"
+  VERSION: ${{ inputs.version }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: pm-gantt-chart
+
+jobs:
+  validate:
+    name: Validate and test
+    runs-on: [self-hosted, linux, pm-gantt-chart]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check ref and version
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "::error::run this workflow from main"; exit 1; }
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must look like v1.2.3"; exit 1; }
+          if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+            echo "::error::tag $VERSION already exists"; exit 1
+          fi
+          code_version="$(sed -nE 's/.*FastAPI\(.*version="([^"]+)".*/\1/p' app/main.py)"
+          [[ -n "$code_version" ]] || { echo "::error::could not read version from app/main.py"; exit 1; }
+          [[ "v$code_version" == "$VERSION" ]] \
+            || { echo "::error::app/main.py says $code_version but you asked for $VERSION; bump it via PR first"; exit 1; }
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -r requirements-dev.txt
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          # Tests use in-memory DBs, and this checkout is the runner workspace,
+          # not APP_DIR, so the production pm_tool.db is never in reach.
+          "$RUNNER_TEMP/venv/bin/python" -m pytest tests -q
+
+  rehearse-migration:
+    name: Rehearse migration on a copy of the live DB
+    needs: validate
+    runs-on: [self-hosted, linux, pm-gantt-chart]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -r requirements.txt
+
+      - name: Rehearse (live DB is only read)
+        run: |
+          set -euo pipefail
+          before="$(sha256sum "$APP_DIR/pm_tool.db" | cut -d' ' -f1)"
+          PYTHON="$RUNNER_TEMP/venv/bin/python" \
+            bash scripts/release/rehearse_migration.sh "$APP_DIR/pm_tool.db" "$PWD"
+          # Informational: the live file can change if users write meanwhile; the
+          # rehearsal itself only reads it (sqlite3 .backup).
+          after="$(sha256sum "$APP_DIR/pm_tool.db" | cut -d' ' -f1)"
+          echo "live db sha256 before=$before after=$after" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Tag and GitHub Release
+    needs: [validate, rehearse-migration]
+    if: ${{ !inputs.dry_run }}
+    runs-on: [self-hosted, linux, pm-gantt-chart]
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create annotated tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -m "pm-gantt-chart $VERSION" "$GITHUB_SHA"
+          git push origin "refs/tags/$VERSION"
+          # Source only: pm_tool.db and .env are never part of a release.
+          gh release create "$VERSION" --verify-tag --generate-notes --title "pm-gantt-chart $VERSION"
+
+  deploy:
+    name: Deploy with backup and rollback
+    needs: release
+    if: ${{ !inputs.dry_run && !inputs.skip_deploy }}
+    runs-on: [self-hosted, linux, pm-gantt-chart]
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version }}
+
+      - name: Deploy
+        run: bash scripts/release/deploy.sh "$VERSION"

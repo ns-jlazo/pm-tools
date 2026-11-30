@@ -89,16 +89,26 @@ curl -sX POST http://localhost:8001/api/projects/1/jira/links \
 
 Three surfaces do the same thing; pick whichever is closest to hand:
 
-- **Update deliverable** panel — pick a deliverable, then click **Link story** in
+- **Update deliverable** panel — pick a deliverable, then click **Find & Link Jira stories** in
   the Jira-stories section.
-- **Create deliverable** panel — **Pick Jira story** queues keys that are linked
+- **Create deliverable** panel — **Find & Link Jira stories** queues keys that are linked
   automatically once the deliverable is saved.
 - **Timeline** — click a deliverable bar and use the **Jira stories** section in
   the quick-edit popover.
 
 In every picker, the **From linked epics** tab lists the stories under the
 project's linked epics (honoring the status filter and marking keys already
-linked); **Search** and **Search by Jira Ticket ID** work as before.
+linked); **Search by Jira Ticket ID** works as before.
+
+All lists show **10 results per page** with *Previous* / *Next page* buttons above
+and below the list. **Search** adds:
+
+- **Quick filter chips** — `project = SNA`, `project = PESRE`, `issueType = Epic`,
+  `issueType = Story`. Click to toggle; selected chips are ANDed with the keyword or
+  JQL. `project = SNA` is on by default (click it to deselect); the choice is
+  remembered in the browser. The exact JQL that runs is shown under the chips.
+- **Multi-select** — tick stories (selection survives page changes), or use
+  *Select page*, then **Link N selected** to link them in one bulk call.
 
 Programmatic:
 
@@ -119,11 +129,35 @@ whole set of work behind a deliverable. In any deliverable story picker, open th
    `SNA`); change it to search another project.
 3. Click **Find stories**. Results honor the story status filter, so closed stories
    stay hidden unless you re-enable them.
-4. Click **Link N stories** — every visible match is linked in one action; there are
-   no per-row checkboxes. The line beneath reports how many are hidden by the filter,
-   whether the 100-result cap was hit, and whether everything is already linked.
+4. Narrow by **Quarter** (year + Q1–Q4, **Custom range**, or **All**). A story is
+   placed by its parent epic's dates, else its own due date; undated stories stay in
+   the list (flagged) and can be hidden with a toggle. Set `JIRA_EPIC_START_FIELD` to
+   your tenant's epic start-date field, otherwise only the epic's due date is used.
+5. Each row shows a **New**, **Linked here** or **Linked to "<deliverable>"** pill
+   (the last is selectable, with a warning). Tick stories — or **Select all new** —
+   and click **Link selected (N)**. The 500-result cap is reported beneath the list.
+6. **Set as deliverable label** stores the label, Jira project and date range on the
+   deliverable (one label each); save the deliverable to keep it.
 
 From the **Create deliverable** panel the keys are queued and linked when you save.
+
+### New stories under a label
+
+Labelled deliverables are re-checked for stories that are not linked yet — on opening
+a workspace, after a label is saved, when the tab regains focus, when a deliverable is
+opened, and from **Check for new stories** next to **Refresh**. This is surface-only:
+a **N new** badge appears on the deliverable and **nothing is linked** until you open
+it, review the pre-ticked stories and click **Link selected**.
+
+```bash
+curl -sX POST 'http://localhost:8001/api/projects/1/jira/label-sync?force=true'
+# -> {"results": [{"deliverable_id": 17, "label": "payments-v2", "total": 12,
+#                  "new_keys": ["SNA-1"], "new_count": 1, "truncated": false}]}
+```
+
+Checks are throttled by `JIRA_SYNC_TTL_SECONDS` (`force=true` bypasses) and Jira
+trouble comes back as an `error` field rather than a failure. There is no
+server-side scheduler.
 
 Programmatic:
 

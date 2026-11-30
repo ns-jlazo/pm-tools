@@ -5,14 +5,20 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import requests
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, object_session, selectinload
 
 from .. import models, schemas
+from ..services import (
+    recalc_deliverable_progress,
+    recalc_milestone_progress,
+    recalc_progress_for_issue,
+)
 from .auth import JiraNotConfigured, get_jira_credentials
 from .client import JiraClient
 
@@ -178,7 +184,24 @@ def _parse_issue_links(raw_json: str, server_url: str) -> List[schemas.JiraIssue
     return refs
 
 
-def _issue_to_read(issue: models.JiraIssue) -> schemas.JiraIssueRead:
+def _parent_summary(issue: models.JiraIssue) -> str:
+    """Summary of the issue's parent (its epic) when that parent is cached."""
+    if not issue.parent_key:
+        return ""
+    session = object_session(issue)
+    if session is None:
+        return ""
+    parent = session.scalar(
+        select(models.JiraIssue).where(models.JiraIssue.jira_key == issue.parent_key)
+    )
+    return parent.summary if parent is not None else ""
+
+
+def _issue_to_read(
+    issue: models.JiraIssue, parent_summary: Optional[str] = None
+) -> schemas.JiraIssueRead:
+    if parent_summary is None:
+        parent_summary = _parent_summary(issue)
     return schemas.JiraIssueRead(
         id=issue.id,
         key=issue.jira_key,
@@ -190,6 +213,7 @@ def _issue_to_read(issue: models.JiraIssue) -> schemas.JiraIssueRead:
         assignee_name=issue.assignee_name,
         assignee_email=issue.assignee_email,
         parent_key=issue.parent_key,
+        parent_summary=parent_summary,
         due_date=issue.due_date,
         synced_at=issue.synced_at,
         links=_parse_issue_links(issue.raw_json, _server_base(issue.jira_url)),
@@ -227,6 +251,10 @@ def _upsert_issue(
         db.flush()
         return issue
 
+    status_changed = (
+        issue.status_category != norm["status_category"]
+        or issue.issue_type != norm["issue_type"]
+    )
     issue.jira_url = norm["jira_url"] or issue.jira_url
     issue.issue_type = norm["issue_type"]
     issue.summary = norm["summary"]
@@ -239,19 +267,37 @@ def _upsert_issue(
     issue.raw_json = json.dumps(raw)
     issue.synced_at = now
     db.flush()
+    if status_changed:
+        recalc_progress_for_issue(db, issue.id)
     return issue
 
 
 # ---------------------------------------------------------------- public API
 
 
-def search(jql: str, limit: int = 25) -> schemas.JiraSearchResponse:
+SEARCH_PAGE_SIZE = 10
+
+
+def search(
+    jql: str,
+    limit: int = SEARCH_PAGE_SIZE,
+    next_page_token: Optional[str] = None,
+) -> schemas.JiraSearchResponse:
     client = get_client()
-    envelope = client.search_issues(jql=jql, max_results=limit)
+    envelope = client.search_issues(
+        jql=jql, max_results=limit, next_page_token=next_page_token
+    )
     server_url = client.url
     issues = [_to_search_result(raw, server_url) for raw in envelope.get("issues") or []]
+    total: Optional[int] = None
+    if not next_page_token:
+        # Only the first page needs it; the UI keeps the number for later pages.
+        try:
+            total = client.count_issues(jql)
+        except Exception:  # the count is a nicety; never fail the search over it
+            logger.warning("Jira approximate-count failed", exc_info=True)
     return schemas.JiraSearchResponse(
-        total=envelope.get("total") or len(issues),
+        total=total,
         issues=issues,
         next_page_token=envelope.get("nextPageToken"),
         is_last=bool(envelope.get("isLast", True)),
@@ -384,15 +430,101 @@ def suggest_labels(
     )
 
 
+def _epic_start_field() -> Optional[str]:
+    """Tenant-specific custom field holding an epic's start date, if configured."""
+    value = (os.environ.get("JIRA_EPIC_START_FIELD") or "").strip()
+    return value or None
+
+
+def _epic_dates(raw_json: str) -> Tuple[Optional[date], Optional[date]]:
+    """(start, due) of an epic from its cached `raw_json`; either may be None."""
+    try:
+        fields = (json.loads(raw_json) or {}).get("fields") or {}
+    except (TypeError, ValueError):
+        return None, None
+    field = _epic_start_field()
+    start = _parse_date(fields.get(field)) if field else None
+    return start, _parse_date(fields.get("duedate"))
+
+
+def _effective_range(
+    epic: Optional[Tuple[Optional[date], Optional[date]]], story_due: Optional[date]
+) -> Tuple[Optional[date], Optional[date]]:
+    """The parent epic's dates, else the story's due date, else undated."""
+    if epic is not None and (epic[0] or epic[1]):
+        start, end = epic
+    elif story_due is not None:
+        start, end = None, story_due
+    else:
+        return None, None
+    # A one-sided range is a single known day.
+    return start or end, end or start
+
+
+def _overlaps(
+    start: Optional[date],
+    end: Optional[date],
+    date_from: Optional[date],
+    date_to: Optional[date],
+) -> bool:
+    if start is None or end is None:
+        return True  # undated stories are kept, and flagged for the caller
+    if date_from is not None and end < date_from:
+        return False
+    if date_to is not None and start > date_to:
+        return False
+    return True
+
+
+def _linked_in_by_key(
+    db: Session, project_id: int
+) -> Dict[str, List[schemas.JiraLinkedIn]]:
+    """Which of the workspace's deliverables already carry each Jira key."""
+    grouped = list_project_deliverable_links(
+        db, project_id, refresh_stale=False
+    ).links_by_deliverable
+    if not grouped:
+        return {}
+    titles = {
+        row.id: row.title
+        for row in db.scalars(
+            select(models.Deliverable).where(models.Deliverable.id.in_(list(grouped)))
+        )
+    }
+    by_key: Dict[str, List[schemas.JiraLinkedIn]] = {}
+    for deliverable_id, links in grouped.items():
+        for link in links:
+            by_key.setdefault(link.issue.key, []).append(
+                schemas.JiraLinkedIn(
+                    deliverable_id=deliverable_id,
+                    title=titles.get(deliverable_id, ""),
+                )
+            )
+    return by_key
+
+
 def search_by_label(
-    label: str, project_key: Optional[str] = None, limit: int = 100
+    label: str,
+    project_key: Optional[str] = None,
+    limit: int = 500,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    db: Optional[Session] = None,
+    project_id: Optional[int] = None,
 ) -> schemas.JiraLabelSearchResponse:
-    """Every issue in `project_key` carrying `label`, newest first."""
+    """Every issue in `project_key` carrying `label`, newest first.
+
+    With `db`, each story is placed in time by its parent epic (fetched in one
+    batch and cached) and the date window filters on that; with `project_id`
+    too, each story reports which deliverables already link it.
+    """
     # A label picked from the typeahead before it started unquoting — or pasted
     # out of a JQL snippet — arrives wrapped in quotes; search for the name.
     cleaned = _unquote_jql(label or "")
     if not cleaned:
         raise ValueError("A Jira label is required.")
+    if date_from and date_to and date_from > date_to:
+        raise ValueError("The start date must be on or before the end date.")
     key = label_project_key(project_key)
     jql = (
         f'project = "{_quote_jql(key)}" AND labels = "{_quote_jql(cleaned)}" '
@@ -400,13 +532,149 @@ def search_by_label(
     )
     client = get_client()
     raws = client.search_all_issues(jql=jql, max_results=limit)
+    # The caller's cap was hit, so there may be more behind it.
+    truncated = len(raws) >= limit
+
+    epics: Dict[str, models.JiraIssue] = {}
+    linked_in: Dict[str, List[schemas.JiraLinkedIn]] = {}
+    if db is not None:
+        now = datetime.utcnow()
+        for raw in raws:
+            _upsert_issue(db, raw, client.url, now)
+        db.commit()
+        parent_keys = {
+            (raw.get("fields") or {}).get("parent", {}).get("key")
+            for raw in raws
+            if (raw.get("fields") or {}).get("parent")
+        }
+        epics = sync_keys(db, [k for k in parent_keys if k])
+        if project_id is not None:
+            linked_in = _linked_in_by_key(db, project_id)
+
+    issues: List[schemas.JiraLabelIssue] = []
+    for raw in raws:
+        base = _to_search_result(raw, client.url)
+        epic = epics.get(base.parent_key or "")
+        start, end = _effective_range(
+            _epic_dates(epic.raw_json) if epic is not None else None, base.due_date
+        )
+        if not _overlaps(start, end, date_from, date_to):
+            continue
+        issues.append(
+            schemas.JiraLabelIssue(
+                **base.model_dump(),
+                labels=list((raw.get("fields") or {}).get("labels") or []),
+                epic_key=base.parent_key,
+                epic_summary=epic.summary if epic is not None else "",
+                effective_start=start,
+                effective_end=end,
+                undated=start is None,
+                linked_in=linked_in.get(base.key, []),
+            )
+        )
     return schemas.JiraLabelSearchResponse(
-        project_key=key,
-        label=cleaned,
-        issues=[_to_search_result(raw, client.url) for raw in raws],
-        # The caller's cap was hit, so there may be more behind it.
-        truncated=len(raws) >= limit,
+        project_key=key, label=cleaned, issues=issues, truncated=truncated
     )
+
+
+# ------------------------------------------------------------------ label sync
+
+# (label, project key, from, to) a cached result was fetched with, so a changed
+# label or window is never answered from a stale entry.
+_LabelSignature = Tuple[str, str, Optional[date], Optional[date]]
+# deliverable id -> (monotonic fetch time, signature, issue keys, truncated)
+_label_sync_cache: Dict[int, Tuple[float, _LabelSignature, List[str], bool]] = {}
+
+
+def _linked_keys(db: Session, deliverable_id: int) -> set:
+    return {
+        link.issue.jira_key
+        for link in _load_links(db, _DELIVERABLE_LINKS, deliverable_id)
+    }
+
+
+def sync_labels(
+    db: Session,
+    project_id: int,
+    force: bool = False,
+    deliverable_id: Optional[int] = None,
+) -> schemas.JiraLabelSyncResponse:
+    """Report each labelled deliverable's stories that are not linked yet.
+
+    Surface-only: it refreshes the issue cache and counts what is new, but never
+    links anything — the user decides what to link. Per-deliverable results are
+    re-used for `JIRA_SYNC_TTL_SECONDS` unless `force`; a cached answer is still
+    compared against the current links, so linking stories clears the badge.
+    Jira trouble comes back as `error`, never as an exception.
+    """
+    if db.get(models.Project, project_id) is None:
+        raise ValueError("Project not found.")
+
+    stmt = select(models.Deliverable).where(
+        models.Deliverable.project_id == project_id,
+        models.Deliverable.jira_label.is_not(None),
+    )
+    if deliverable_id is not None:
+        stmt = stmt.where(models.Deliverable.id == deliverable_id)
+        force = True  # an explicit per-deliverable check is never throttled
+    deliverables = list(db.scalars(stmt.order_by(models.Deliverable.id)))
+
+    ttl = _ttl_seconds()
+    results: List[schemas.JiraLabelSyncItem] = []
+    for deliverable in deliverables:
+        signature: _LabelSignature = (
+            deliverable.jira_label,
+            deliverable.jira_label_project_key or "",
+            deliverable.jira_label_from,
+            deliverable.jira_label_to,
+        )
+        cached = _label_sync_cache.get(deliverable.id)
+        fresh = (
+            not force
+            and cached is not None
+            and cached[1] == signature
+            and time.monotonic() - cached[0] < ttl
+        )
+        item = schemas.JiraLabelSyncItem(
+            deliverable_id=deliverable.id, label=deliverable.jira_label
+        )
+        try:
+            if fresh:
+                keys, truncated = cached[2], cached[3]
+                item.cached = True
+            else:
+                response = search_by_label(
+                    deliverable.jira_label,
+                    project_key=deliverable.jira_label_project_key,
+                    date_from=deliverable.jira_label_from,
+                    date_to=deliverable.jira_label_to,
+                    db=db,
+                    project_id=project_id,
+                )
+                keys = [issue.key for issue in response.issues]
+                truncated = response.truncated
+                _label_sync_cache[deliverable.id] = (
+                    time.monotonic(),
+                    signature,
+                    keys,
+                    truncated,
+                )
+        except JiraNotConfigured as exc:
+            return schemas.JiraLabelSyncResponse(results=results, error=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Label sync failed for deliverable %s: %s", deliverable.id, exc
+            )
+            item.error = "Could not check Jira for this label."
+            results.append(item)
+            continue
+        linked = _linked_keys(db, deliverable.id)
+        item.total = len(keys)
+        item.new_keys = [key for key in keys if key not in linked]
+        item.new_count = len(item.new_keys)
+        item.truncated = truncated
+        results.append(item)
+    return schemas.JiraLabelSyncResponse(results=results)
 
 
 def sync_keys(db: Session, keys: Sequence[str]) -> Dict[str, models.JiraIssue]:
@@ -518,6 +786,11 @@ def link_epic_to_project(
     issue = fetched.get(payload.jira_key.upper()) or fetched.get(payload.jira_key)
     if issue is None:
         raise ValueError(f"Jira issue {payload.jira_key} was not found.")
+    if not _is_epic(issue):
+        raise ValueError(
+            f"{issue.jira_key} is a {issue.issue_type or 'non-epic issue'}; "
+            "only epics can be linked here."
+        )
 
     existing = db.scalar(
         select(models.ProjectJiraLink).where(
@@ -630,6 +903,27 @@ def _require_owner(db: Session, kind: _LinkKind, owner_id: int):
     return owner
 
 
+def _ensure_parents_cached(db: Session, issues: Sequence[models.JiraIssue]) -> None:
+    """Fetch, in one batch, any parent epic of these issues not yet cached."""
+    parent_keys = {issue.parent_key for issue in issues if issue.parent_key}
+    if not parent_keys:
+        return
+    cached = set(
+        db.scalars(
+            select(models.JiraIssue.jira_key).where(
+                models.JiraIssue.jira_key.in_(parent_keys)
+            )
+        )
+    )
+    missing = parent_keys - cached
+    if not missing:
+        return
+    try:
+        sync_keys(db, sorted(missing))
+    except Exception as exc:  # noqa: BLE001 - the epic name is a nicety
+        logger.warning("Parent epic lookup failed for %s: %s", sorted(missing), exc)
+
+
 def _list_owner_links(
     db: Session, kind: _LinkKind, owner_id: int, refresh_stale: bool = True
 ) -> List[Any]:
@@ -649,7 +943,54 @@ def _list_owner_links(
         else:
             links = _load_links(db, kind, owner_id)
 
+    # Stories are shown under their epic, so make sure each epic is cached.
+    _ensure_parents_cached(db, [link.issue for link in links])
     return [kind.read_factory(link) for link in links]
+
+
+_EPIC_CHILD_LIMIT = 500
+
+
+def _is_epic(issue: models.JiraIssue) -> bool:
+    return (issue.issue_type or "").strip().lower() == "epic"
+
+
+def _expand_epics(
+    db: Session,
+    keys: Sequence[str],
+    fetched: Dict[str, models.JiraIssue],
+    result: schemas.JiraBulkLinkResult,
+) -> List[str]:
+    """Replace every epic key with the keys of the stories under it.
+
+    Work items link stories only, so an epic is never linked itself. It is a
+    convenient way to pick all of its stories at once. `fetched` is updated with
+    the children, `result.expanded` records epic -> stories, and an epic with no
+    stories is reported in `result.empty_epics`.
+    """
+    expanded_keys: List[str] = []
+    for key in keys:
+        issue = fetched.get(key.upper()) or fetched.get(key)
+        if issue is None or not _is_epic(issue):
+            expanded_keys.append(key)
+            continue
+        children = fetch_children(issue.jira_key, limit=_EPIC_CHILD_LIMIT)
+        child_keys = [child.key for child in children]
+        if not child_keys:
+            result.empty_epics.append(issue.jira_key)
+            continue
+        fetched.update(sync_keys(db, child_keys))
+        result.expanded[issue.jira_key] = child_keys
+        expanded_keys.extend(child_keys)
+    return list(dict.fromkeys(expanded_keys))
+
+
+def _recalc_if_deliverable(db: Session, kind: "_LinkKind", owner_id: int) -> None:
+    # Name kept for its call sites; it now covers milestones too.
+    if kind.link_model is models.DeliverableJiraLink:
+        recalc_deliverable_progress(db, owner_id)
+    elif kind.link_model is models.MilestoneJiraLink:
+        recalc_milestone_progress(db, owner_id)
 
 
 def _link_one(
@@ -661,6 +1002,11 @@ def _link_one(
     issue = fetched.get(payload.jira_key.upper()) or fetched.get(payload.jira_key)
     if issue is None:
         raise ValueError(f"Jira issue {payload.jira_key} was not found.")
+    if _is_epic(issue):
+        raise ValueError(
+            f"{issue.jira_key} is an epic. Work items link stories only; "
+            "link the epic through the bulk endpoint to link all of its stories."
+        )
 
     existing = db.scalar(
         select(kind.link_model).where(
@@ -677,6 +1023,8 @@ def _link_one(
         linked_at=datetime.utcnow(),
     )
     db.add(link)
+    db.flush()
+    _recalc_if_deliverable(db, kind, owner_id)
     db.commit()
     db.refresh(link)
     return kind.read_factory(link)
@@ -698,11 +1046,12 @@ def _link_many(
         return schemas.JiraBulkLinkResult()
 
     fetched = sync_keys(db, requested)
+    result = schemas.JiraBulkLinkResult()
+    requested = _expand_epics(db, requested, fetched, result)
     existing_issue_ids = {
         link.jira_issue_id for link in _load_links(db, kind, owner_id)
     }
 
-    result = schemas.JiraBulkLinkResult()
     now = datetime.utcnow()
     for key in requested:
         issue = fetched.get(key.upper()) or fetched.get(key)
@@ -723,6 +1072,8 @@ def _link_many(
         result.linked.append(issue.jira_key)
 
     if result.linked:
+        db.flush()
+        _recalc_if_deliverable(db, kind, owner_id)
         db.commit()
     return result
 
@@ -732,6 +1083,8 @@ def _unlink(db: Session, kind: _LinkKind, owner_id: int, link_id: int) -> None:
     if link is None or kind.owner_id_of(link) != owner_id:
         raise ValueError("Link not found.")
     db.delete(link)
+    db.flush()
+    _recalc_if_deliverable(db, kind, owner_id)
     db.commit()
 
 

@@ -1,8 +1,15 @@
 from typing import Dict, List, Optional
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """SQLite drops tzinfo; created_at is always stored as UTC, so restore it."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
 
 
 class ProjectCreate(BaseModel):
@@ -10,7 +17,9 @@ class ProjectCreate(BaseModel):
     description: str = ""
     color: str = Field(default="#0f766e", min_length=4, max_length=20)
     is_example: bool = False
-    # When the software becomes available to customers.
+    status: str = Field(default="active", pattern="^(active|inactive)$")
+    # Seeds the workspace's first release (see `services.create_project`).
+    release_name: Optional[str] = Field(default=None, max_length=160)
     release_date: Optional[date] = None
 
 
@@ -19,14 +28,54 @@ class ProjectUpdate(BaseModel):
     description: Optional[str] = None
     color: Optional[str] = Field(default=None, min_length=4, max_length=20)
     is_example: Optional[bool] = None
-    # An explicit null clears the date — see `services.update_project`.
+    status: Optional[str] = Field(default=None, pattern="^(active|inactive)$")
+    # Only honored when is_example flips true -> false: drop the sample data.
+    clear_sample_data: bool = False
+
+
+class ProjectRead(BaseModel):
+    id: int
+    name: str
+    description: str = ""
+    color: str
+    is_example: bool = False
+    status: str = "active"
+    created_at: Optional[datetime] = None
+
+    _created_at_utc = field_validator("created_at")(_as_utc)
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+RELEASE_STATUS_PATTERN = "^(planned|on_track|at_risk|completed)$"
+
+
+class ReleaseCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    description: str = ""
+    release_date: Optional[date] = None
+    status: str = Field(default="planned", pattern=RELEASE_STATUS_PATTERN)
+
+
+class ReleaseUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=160)
+    description: Optional[str] = None
+    status: Optional[str] = Field(default=None, pattern=RELEASE_STATUS_PATTERN)
+    # An explicit null clears the date — see `services.update_release`.
     release_date: Optional[date] = None
 
 
-class ProjectRead(ProjectCreate):
+class ReleaseRead(ReleaseCreate):
     id: int
+    project_id: int
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ReleaseCard(ReleaseRead):
+    total_deliverables: int = 0
+    delayed_deliverables: int = 0
+    at_risk_deliverables: int = 0
 
 
 class ProjectCard(BaseModel):
@@ -35,10 +84,15 @@ class ProjectCard(BaseModel):
     description: str
     color: str
     is_example: bool = False
+    status: str = "active"
+    created_at: Optional[datetime] = None
+    _created_at_utc = field_validator("created_at")(_as_utc)
     total_deliverables: int
     delayed_deliverables: int
     at_risk_deliverables: int
     total_teams: int
+    total_releases: int = 0
+    next_release_date: Optional[date] = None
 
 
 class ProjectKeyDateCreate(BaseModel):
@@ -47,6 +101,8 @@ class ProjectKeyDateCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     color: str = Field(default="#7c3aed", min_length=4, max_length=20)
     event_date: date
+    # Defaults to the workspace's latest release when omitted.
+    release_id: Optional[int] = None
 
 
 class ProjectKeyDateUpdate(BaseModel):
@@ -58,6 +114,7 @@ class ProjectKeyDateUpdate(BaseModel):
 class ProjectKeyDateRead(ProjectKeyDateCreate):
     id: int
     project_id: int
+    release_id: Optional[int] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -136,8 +193,17 @@ class MilestoneRead(BaseModel):
     risk_level: str
 
 
+def _blank_to_none(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
 class DeliverableBase(BaseModel):
     project_id: Optional[int] = None
+    # Defaults to the workspace's latest release when omitted.
+    release_id: Optional[int] = None
     title: str = Field(min_length=1, max_length=200)
     description: str = ""
     team_id: int
@@ -149,6 +215,15 @@ class DeliverableBase(BaseModel):
     progress: int = Field(default=0, ge=0, le=100)
     dependency_ids: List[int] = Field(default_factory=list)
     contributor_team_ids: List[int] = Field(default_factory=list)
+    jira_label: Optional[str] = Field(default=None, max_length=100)
+    jira_label_project_key: Optional[str] = Field(default=None, max_length=50)
+    jira_label_from: Optional[date] = None
+    jira_label_to: Optional[date] = None
+
+    @field_validator("jira_label", "jira_label_project_key")
+    @classmethod
+    def _blank_to_none(cls, value: Optional[str]) -> Optional[str]:
+        return _blank_to_none(value)
 
 
 class DeliverableCreate(DeliverableBase):
@@ -167,11 +242,21 @@ class DeliverableUpdate(BaseModel):
     progress: Optional[int] = Field(default=None, ge=0, le=100)
     dependency_ids: Optional[List[int]] = None
     contributor_team_ids: Optional[List[int]] = None
+    jira_label: Optional[str] = Field(default=None, max_length=100)
+    jira_label_project_key: Optional[str] = Field(default=None, max_length=50)
+    jira_label_from: Optional[date] = None
+    jira_label_to: Optional[date] = None
+
+    @field_validator("jira_label", "jira_label_project_key")
+    @classmethod
+    def _blank_to_none(cls, value: Optional[str]) -> Optional[str]:
+        return _blank_to_none(value)
 
 
 class DeliverableRead(BaseModel):
     id: int
     project_id: int
+    release_id: Optional[int] = None
     title: str
     description: str
     team_id: int
@@ -193,6 +278,10 @@ class DeliverableRead(BaseModel):
     dependency_slip_days: int
     milestone_slip_days: int
     risk_reasons: List[str]
+    jira_label: Optional[str] = None
+    jira_label_project_key: Optional[str] = None
+    jira_label_from: Optional[date] = None
+    jira_label_to: Optional[date] = None
     # Embedded rather than fetched per row: the timeline renders milestone
     # sub-rows straight from the dashboard payload.
     milestones: List[MilestoneRead] = Field(default_factory=list)
@@ -207,6 +296,9 @@ class DashboardSummary(BaseModel):
 
 class DashboardData(BaseModel):
     project: ProjectRead
+    # The release the deliverables and key dates belong to (None: no releases yet).
+    release: Optional[ReleaseRead] = None
+    releases: List[ReleaseRead] = Field(default_factory=list)
     teams: List[TeamRead]
     deliverables: List[DeliverableRead]
     summary: DashboardSummary
@@ -236,7 +328,7 @@ class JiraSearchResult(BaseModel):
 
 
 class JiraSearchResponse(BaseModel):
-    total: int
+    total: Optional[int] = None
     issues: List[JiraSearchResult]
     next_page_token: Optional[str] = None
     is_last: bool = True
@@ -256,6 +348,8 @@ class JiraIssueLinkRef(BaseModel):
 
 class JiraIssueRead(JiraSearchResult):
     id: int
+    # Summary of `parent_key`'s issue (the epic), when it is cached locally.
+    parent_summary: str = ""
     synced_at: datetime
     links: List[JiraIssueLinkRef] = Field(default_factory=list)
 
@@ -277,6 +371,9 @@ class JiraBulkLinkResult(BaseModel):
     linked: List[str] = Field(default_factory=list)
     skipped: List[str] = Field(default_factory=list)
     not_found: List[str] = Field(default_factory=list)
+    # epic key -> the story keys it stood for. Epics are never linked themselves.
+    expanded: Dict[str, List[str]] = Field(default_factory=dict)
+    empty_epics: List[str] = Field(default_factory=list)
 
 
 class JiraLabelSuggestions(BaseModel):
@@ -288,11 +385,50 @@ class JiraLabelSuggestions(BaseModel):
     source: str = "suggestions"
 
 
+class JiraLinkedIn(BaseModel):
+    """A deliverable in the workspace that already has a story linked."""
+
+    deliverable_id: int
+    title: str
+
+
+class JiraLabelIssue(JiraSearchResult):
+    """A label-search hit, annotated for the deliverable label picker."""
+
+    labels: List[str] = Field(default_factory=list)
+    epic_key: Optional[str] = None
+    epic_summary: str = ""
+    # The epic's dates, else the story's due date. Both None means undated.
+    effective_start: Optional[date] = None
+    effective_end: Optional[date] = None
+    undated: bool = False
+    linked_in: List[JiraLinkedIn] = Field(default_factory=list)
+
+
 class JiraLabelSearchResponse(BaseModel):
     project_key: str
     label: str
-    issues: List[JiraSearchResult] = Field(default_factory=list)
+    issues: List[JiraLabelIssue] = Field(default_factory=list)
     truncated: bool = False
+
+
+class JiraLabelSyncItem(BaseModel):
+    deliverable_id: int
+    label: str
+    total: int = 0
+    new_keys: List[str] = Field(default_factory=list)
+    new_count: int = 0
+    truncated: bool = False
+    # True when served from the throttle cache rather than a fresh Jira search.
+    cached: bool = False
+    error: Optional[str] = None
+
+
+class JiraLabelSyncResponse(BaseModel):
+    """Surface-only: reports stories not yet linked, never links anything."""
+
+    results: List[JiraLabelSyncItem] = Field(default_factory=list)
+    error: Optional[str] = None
 
 
 class ProjectJiraLinkRead(BaseModel):

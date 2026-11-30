@@ -42,7 +42,7 @@ Read-only Jira integration for the pm-gantt-chart UI, letting users link Jira **
   - [x] `JiraProjectPanel` — linked epics grouped by team (with `null` bucket for Unassigned), status pills, per-row Unlink, panel-wide Refresh.
   - [x] `JiraEpicChildren` — on-demand collapsible sidebar hitting `/api/jira/issues/{epic}/children`.
   - [x] `JiraDeliverableLinks` — chip strip under the Update-deliverable form and inside the Gantt inline popover; per-deliverable Link/Unlink modal.
-  - [x] `WorkspaceView` extended with the Jira panel and `onNotify` bridge to the shared status banner.
+  - [x] `ReleaseOverviewView` extended with the Jira panel and `onNotify` bridge to the shared status banner.
 - [x] `static/styles.css` — `.jira-panel`, `.jira-status-pill` (todo/in-progress/done color coding), `.jira-modal*`, `.jira-chip*`, `.jira-children*`.
 - [x] `static/index.html` — cache-busting bumped to `?v=20260812`.
 
@@ -105,7 +105,7 @@ made every Jira lookup (e.g. `SNA-28969`) fail, plus one blind spot:
   refetches). Anything in Jira's `done` category is hidden by default; explicit
   choices persist per project in `localStorage` under
   `pm-tool.jira-status-filter.<projectId>`. New `JiraStatusFilter` chip row, shared
-  `useJiraStatusFilter` state in `WorkspaceView`. `GET
+  `useJiraStatusFilter` state in `ReleaseOverviewView`. `GET
   /api/jira/issues/{epic_key}/children` default `limit` raised 50 → 200 so a busy
   epic isn't truncated before filtering.
 - [x] **Link stories from every deliverable surface.** `JiraPickerModal` gained a
@@ -136,7 +136,7 @@ made every Jira lookup (e.g. `SNA-28969`) fail, plus one blind spot:
   columns, so the `ALTER TABLE` is explicit; the column check gates the backfill, so
   a workspace demoted later in the UI is never re-promoted. `seed_data()` creates the
   default workspaces with `is_example=True`.
-- [x] **Split landing sections.** `LandingView` partitions on `is_example` into
+- [x] **Split landing sections.** `DashboardView` partitions on `is_example` into
   "Active project workspaces" (with a `No real workspaces yet` empty state) and
   "Example workspaces". Card markup extracted into a `ProjectCard` component; example
   cards get a dashed border and an `Example` pill. The flag is set in the
@@ -327,6 +327,35 @@ deliverable 2 → SNA-28969).
   height, internal scrolling, backdrop / Close / Esc dismiss, `Link story` picker stacking
   above it; create + update a deliverable and watch the toasts fade) — endpoints, math,
   and served markup verified, DOM interaction not driven.
+
+## Phase: Search upgrade (10/page, JQL chips, SNA default, multi-select)
+
+- [x] "Pick Jira story" → "Select Jira stories" (`static/app.js`, `SKILL.md`).
+- [x] `GET /api/jira/search` defaults to `limit=10` and accepts `next_page_token`;
+  `scripts/jira-search.py` gets `--page-token` and a 10 default. Two service tests added.
+- [x] Picker: 10 per page everywhere (Search = token stack, Label/Epics = client-side).
+- [x] Search tab chips (`project = SNA/PESRE`, `issueType = Epic/Story`), SNA on by default,
+  persisted in localStorage (`pm-tool.jira-search-chips`); chips AND with keyword/JQL.
+- [x] Multi-select with cross-page selection and **Link N selected** (reuses the existing
+  `/jira/links/bulk` endpoint). Epic→project picker stays single-link.
+- [ ] Browser click-through not yet driven (needs live Jira): paging, chip toggle re-search,
+  select across pages then bulk link.
+
+## Phase: Deliverable Jira labels
+
+- [x] `deliverables.jira_label`, `jira_label_project_key`, `jira_label_from`, `jira_label_to`
+  (nullable; `_migrate_jira_label` adds them in place). Label trimmed, blank → null,
+  `from <= to` enforced.
+- [x] `GET /api/jira/labels/issues`: date window (parent epic dates → story due date →
+  undated), up to 500 results, `labels`/`epic_*`/`effective_*`/`linked_in` per story.
+  Optional `JIRA_EPIC_START_FIELD` for the tenant's epic start-date field.
+- [x] `POST /api/projects/{id}/jira/label-sync`: surface-only "N new" counts, per-deliverable
+  TTL throttle, soft failure.
+- [x] Picker: quarter control, row list with New / Linked here / Linked to pills,
+  **Link selected (N)**, **Set as deliverable label**; form label chip; roster badge;
+  triggers on workspace open, label save, tab refocus, deliverable open and a manual button.
+- [ ] Browser click-through not yet driven (needs live Jira).
+- [~] Optional interval auto-check and a server-side scheduler — not built.
 
 ## Deferred / out of scope
 

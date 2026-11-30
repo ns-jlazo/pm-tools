@@ -66,10 +66,17 @@ def seed_data(db: Session) -> None:
             description=description,
             color=color,
             is_example=True,
-            release_date=release_date,
         )
         db.add(project)
         projects.append(project)
+    db.flush()
+    seed_releases = {}
+    for project, (_, _, _, release_date) in zip(projects, DEFAULT_PROJECTS):
+        release = models.Release(
+            project_id=project.id, name="Release 1", release_date=release_date
+        )
+        db.add(release)
+        seed_releases[project.id] = release
     db.flush()
 
     for project_index, project in enumerate(projects):
@@ -90,6 +97,7 @@ def seed_data(db: Session) -> None:
         deliverables = [
             models.Deliverable(
                 project_id=project.id,
+                release_id=seed_releases[project.id].id,
                 title=f"{prefix} Requirements Lock",
                 description="Freeze scope and acceptance criteria for the quarter.",
                 team_id=team_map["Core Platform"],
@@ -102,6 +110,7 @@ def seed_data(db: Session) -> None:
             ),
             models.Deliverable(
                 project_id=project.id,
+                release_id=seed_releases[project.id].id,
                 title=f"{prefix} API Contracts",
                 description="Finalize service contracts used by downstream teams.",
                 team_id=team_map["Core Platform"],
@@ -114,6 +123,7 @@ def seed_data(db: Session) -> None:
             ),
             models.Deliverable(
                 project_id=project.id,
+                release_id=seed_releases[project.id].id,
                 title=f"{prefix} Mobile UX Build",
                 description="Implement the first feature wave in the mobile client.",
                 team_id=team_map["Mobile Experience"],
@@ -126,6 +136,7 @@ def seed_data(db: Session) -> None:
             ),
             models.Deliverable(
                 project_id=project.id,
+                release_id=seed_releases[project.id].id,
                 title=f"{prefix} Analytics Schema",
                 description="Define the event schema that supports launch reporting.",
                 team_id=team_map["Data & Analytics"],
@@ -138,6 +149,7 @@ def seed_data(db: Session) -> None:
             ),
             models.Deliverable(
                 project_id=project.id,
+                release_id=seed_releases[project.id].id,
                 title=f"{prefix} Launch Readiness",
                 description="Cross-functional milestone for launch decisioning.",
                 team_id=team_map["Data & Analytics"],
@@ -213,19 +225,24 @@ def get_project(db: Session, project_id: int) -> Optional[models.Project]:
     return db.get(models.Project, project_id)
 
 
-# Project fields where an explicit null is a real value, not "leave alone".
-_NULLABLE_PROJECT_FIELDS = frozenset({"release_date"})
-
-
 def create_project(db: Session, payload: schemas.ProjectCreate) -> models.Project:
     project = models.Project(
         name=payload.name,
         description=payload.description,
         color=payload.color,
         is_example=payload.is_example,
-        release_date=payload.release_date,
+        status=payload.status,
     )
     db.add(project)
+    db.flush()
+    # Every workspace starts with one release so there is always somewhere to plan.
+    db.add(
+        models.Release(
+            project_id=project.id,
+            name=(payload.release_name or "").strip() or "Release 1",
+            release_date=payload.release_date,
+        )
+    )
     db.commit()
     db.refresh(project)
     return project
@@ -235,6 +252,7 @@ def update_project(
     db: Session, project: models.Project, payload: schemas.ProjectUpdate
 ) -> models.Project:
     updates = payload.model_dump(exclude_unset=True)
+    clear_sample_data = updates.pop("clear_sample_data", False)
     if "name" in updates and updates["name"] and updates["name"] != project.name:
         clash = db.scalar(
             select(models.Project).where(
@@ -244,12 +262,17 @@ def update_project(
         )
         if clash is not None:
             raise ValueError("Another project already uses that name.")
+    promoting = project.is_example and updates.get("is_example") is False
     for field, value in updates.items():
-        # description may legitimately be cleared to "", so only skip None —
-        # except for release_date, where None *is* the cleared state. Since the
-        # dump excludes unset fields, a null that reaches here was sent on purpose.
-        if value is not None or field in _NULLABLE_PROJECT_FIELDS:
+        # description may legitimately be cleared to "", so only skip None.
+        if value is not None:
             setattr(project, field, value)
+    if promoting and clear_sample_data:
+        # Deleting through the ORM cascades milestones, links and dependencies.
+        for deliverable in list(project.deliverables):
+            db.delete(deliverable)
+        for key_date in list(project.key_dates):
+            db.delete(key_date)
     db.commit()
     db.refresh(project)
     return project
@@ -266,13 +289,104 @@ def delete_project(db: Session, project: models.Project) -> None:
     db.commit()
 
 
-def list_key_dates(db: Session, project_id: int) -> List[models.ProjectKeyDate]:
+def list_releases(db: Session, project_id: int) -> List[models.Release]:
     stmt = (
-        select(models.ProjectKeyDate)
-        .where(models.ProjectKeyDate.project_id == project_id)
-        .order_by(models.ProjectKeyDate.event_date)
+        select(models.Release)
+        .where(models.Release.project_id == project_id)
+        .order_by(models.Release.release_date.is_(None), models.Release.release_date, models.Release.id)
     )
     return list(db.scalars(stmt).all())
+
+
+def get_release(db: Session, release_id: int) -> Optional[models.Release]:
+    return db.get(models.Release, release_id)
+
+
+def default_release(db: Session, project_id: int) -> models.Release:
+    """The release used when a caller does not name one: the latest, by id.
+
+    A workspace with no releases gets "Release 1" created on the spot so
+    deliverables and key dates always have a home.
+    """
+    release = db.scalar(
+        select(models.Release)
+        .where(models.Release.project_id == project_id)
+        .order_by(models.Release.id.desc())
+        .limit(1)
+    )
+    if release is None:
+        release = models.Release(project_id=project_id, name="Release 1")
+        db.add(release)
+        db.flush()
+    return release
+
+
+def resolve_release_id(db: Session, project_id: int, release_id: Optional[int]) -> int:
+    if release_id is None:
+        return default_release(db, project_id).id
+    release = db.get(models.Release, release_id)
+    if release is None or release.project_id != project_id:
+        raise ValueError("Release does not belong to the selected project.")
+    return release.id
+
+
+def _check_release_name(
+    db: Session, project_id: int, name: str, exclude_id: Optional[int] = None
+) -> None:
+    stmt = select(models.Release).where(
+        models.Release.project_id == project_id, models.Release.name == name
+    )
+    clash = db.scalar(stmt)
+    if clash is not None and clash.id != exclude_id:
+        raise ValueError("Another release in this workspace already uses that name.")
+
+
+def create_release(
+    db: Session, project_id: int, payload: schemas.ReleaseCreate
+) -> models.Release:
+    _check_release_name(db, project_id, payload.name)
+    release = models.Release(
+        project_id=project_id,
+        name=payload.name,
+        description=payload.description,
+        release_date=payload.release_date,
+        status=payload.status,
+    )
+    db.add(release)
+    db.commit()
+    db.refresh(release)
+    return release
+
+
+def update_release(
+    db: Session, release: models.Release, payload: schemas.ReleaseUpdate
+) -> models.Release:
+    updates = payload.model_dump(exclude_unset=True)
+    if updates.get("name"):
+        _check_release_name(db, release.project_id, updates["name"], release.id)
+    for field, value in updates.items():
+        # An explicit null is the cleared state only for the date.
+        if value is not None or field == "release_date":
+            setattr(release, field, value)
+    db.commit()
+    db.refresh(release)
+    return release
+
+
+def delete_release(db: Session, release: models.Release) -> None:
+    db.delete(release)
+    db.commit()
+
+
+def list_key_dates(
+    db: Session, project_id: int, release_id: Optional[int] = None
+) -> List[models.ProjectKeyDate]:
+    stmt = select(models.ProjectKeyDate).where(
+        models.ProjectKeyDate.project_id == project_id
+    )
+    if release_id is not None:
+        stmt = stmt.where(models.ProjectKeyDate.release_id == release_id)
+    return list(db.scalars(stmt.order_by(models.ProjectKeyDate.event_date)).all())
 
 
 def get_key_date(db: Session, key_date_id: int) -> Optional[models.ProjectKeyDate]:
@@ -284,6 +398,7 @@ def create_key_date(
 ) -> models.ProjectKeyDate:
     key_date = models.ProjectKeyDate(
         project_id=project_id,
+        release_id=resolve_release_id(db, project_id, payload.release_id),
         name=payload.name,
         color=payload.color,
         event_date=payload.event_date,
@@ -459,10 +574,15 @@ def calculate_risk(deliverable: models.Deliverable) -> DeliverableRisk:
     )
 
 
-def list_deliverables(db: Session, project_id: int) -> List[models.Deliverable]:
+def list_deliverables(
+    db: Session, project_id: int, release_id: Optional[int] = None
+) -> List[models.Deliverable]:
+    conditions = [models.Deliverable.project_id == project_id]
+    if release_id is not None:
+        conditions.append(models.Deliverable.release_id == release_id)
     stmt = (
         select(models.Deliverable)
-        .where(models.Deliverable.project_id == project_id)
+        .where(*conditions)
         .options(
             selectinload(models.Deliverable.team),
             selectinload(models.Deliverable.contributor_teams),
@@ -511,6 +631,7 @@ def serialize_deliverable(deliverable: models.Deliverable) -> schemas.Deliverabl
     return schemas.DeliverableRead(
         id=deliverable.id,
         project_id=deliverable.project_id,
+        release_id=deliverable.release_id,
         title=deliverable.title,
         description=deliverable.description,
         team_id=deliverable.team_id,
@@ -532,6 +653,10 @@ def serialize_deliverable(deliverable: models.Deliverable) -> schemas.Deliverabl
         dependency_slip_days=risk.dependency_slip_days,
         milestone_slip_days=risk.milestone_slip_days,
         risk_reasons=risk.risk_reasons,
+        jira_label=deliverable.jira_label,
+        jira_label_project_key=deliverable.jira_label_project_key,
+        jira_label_from=deliverable.jira_label_from,
+        jira_label_to=deliverable.jira_label_to,
         milestones=[
             serialize_milestone(milestone)
             for milestone in _sorted_milestones(deliverable)
@@ -586,15 +711,99 @@ def replace_contributor_teams(
     deliverable.contributor_teams = teams
 
 
+def _check_label_range(start: Optional[date], end: Optional[date]) -> None:
+    if start is not None and end is not None and start > end:
+        raise ValueError("Jira label range start must be on or before its end.")
+
+
+def _percent_done(rows) -> int:
+    """Percent of non-epic (issue_type, status_category) rows that are done."""
+    stories = [r for r in rows if (r[0] or "").strip().lower() != "epic"]
+    if not stories:
+        return 0
+    done = sum(1 for r in stories if (r[1] or "").strip().lower() == "done")
+    return round(done / len(stories) * 100)
+
+
+def compute_deliverable_progress(db: Session, deliverable_id: int) -> int:
+    """Percent of a deliverable's linked stories that are done.
+
+    Epics are never counted as stories. With no stories the result is 0.
+    """
+    rows = db.execute(
+        select(models.JiraIssue.issue_type, models.JiraIssue.status_category)
+        .join(
+            models.DeliverableJiraLink,
+            models.DeliverableJiraLink.jira_issue_id == models.JiraIssue.id,
+        )
+        .where(models.DeliverableJiraLink.deliverable_id == deliverable_id)
+    ).all()
+    return _percent_done(rows)
+
+
+def compute_milestone_progress(db: Session, milestone_id: int) -> int:
+    """Percent of a milestone's linked stories that are done (epics ignored)."""
+    rows = db.execute(
+        select(models.JiraIssue.issue_type, models.JiraIssue.status_category)
+        .join(
+            models.MilestoneJiraLink,
+            models.MilestoneJiraLink.jira_issue_id == models.JiraIssue.id,
+        )
+        .where(models.MilestoneJiraLink.milestone_id == milestone_id)
+    ).all()
+    return _percent_done(rows)
+
+
+def recalc_milestone_progress(db: Session, milestone_id: int) -> None:
+    """Recompute and store progress for one milestone (caller commits)."""
+    milestone = db.get(models.Milestone, milestone_id)
+    if milestone is None:
+        return
+    value = compute_milestone_progress(db, milestone_id)
+    if milestone.progress != value:
+        milestone.progress = value
+
+
+def recalc_deliverable_progress(db: Session, deliverable_id: int) -> None:
+    """Recompute and store progress for one deliverable (caller commits)."""
+    deliverable = db.get(models.Deliverable, deliverable_id)
+    if deliverable is None:
+        return
+    value = compute_deliverable_progress(db, deliverable_id)
+    if deliverable.progress != value:
+        deliverable.progress = value
+
+
+def recalc_progress_for_issue(db: Session, jira_issue_id: int) -> None:
+    """Recompute progress for every deliverable linked to a Jira issue."""
+    db.flush()
+    ids = db.scalars(
+        select(models.DeliverableJiraLink.deliverable_id).where(
+            models.DeliverableJiraLink.jira_issue_id == jira_issue_id
+        )
+    ).all()
+    for deliverable_id in set(ids):
+        recalc_deliverable_progress(db, deliverable_id)
+    milestone_ids = db.scalars(
+        select(models.MilestoneJiraLink.milestone_id).where(
+            models.MilestoneJiraLink.jira_issue_id == jira_issue_id
+        )
+    ).all()
+    for milestone_id in set(milestone_ids):
+        recalc_milestone_progress(db, milestone_id)
+
+
 def create_deliverable(
     db: Session, project_id: int, payload: schemas.DeliverableCreate
 ) -> models.Deliverable:
     team = db.get(models.Team, payload.team_id)
     if team is None or team.project_id != project_id:
         raise ValueError("Team does not belong to the selected project.")
+    _check_label_range(payload.jira_label_from, payload.jira_label_to)
 
     deliverable = models.Deliverable(
         project_id=project_id,
+        release_id=resolve_release_id(db, project_id, payload.release_id),
         title=payload.title,
         description=payload.description,
         team_id=payload.team_id,
@@ -603,7 +812,11 @@ def create_deliverable(
         current_start=payload.current_start,
         current_end=payload.current_end,
         status=payload.status,
-        progress=payload.progress,
+        progress=0,
+        jira_label=payload.jira_label,
+        jira_label_project_key=payload.jira_label_project_key,
+        jira_label_from=payload.jira_label_from,
+        jira_label_to=payload.jira_label_to,
     )
     db.add(deliverable)
     db.flush()
@@ -626,11 +839,18 @@ def update_deliverable(
     updates = payload.model_dump(exclude_unset=True)
     dependency_ids = updates.pop("dependency_ids", None)
     contributor_ids = updates.pop("contributor_team_ids", None)
+    # Progress is derived from linked Jira stories; never accept it from clients.
+    updates.pop("progress", None)
 
     if "team_id" in updates:
         team = db.get(models.Team, updates["team_id"])
         if team is None or team.project_id != project_id:
             raise ValueError("Team does not belong to the selected project.")
+
+    _check_label_range(
+        updates.get("jira_label_from", deliverable.jira_label_from),
+        updates.get("jira_label_to", deliverable.jira_label_to),
+    )
 
     for field, value in updates.items():
         setattr(deliverable, field, value)
@@ -686,7 +906,8 @@ def create_milestone(
         target_date=payload.target_date,
         actual_date=payload.actual_date,
         status=payload.status,
-        progress=payload.progress,
+        # Derived from linked Jira stories; never accepted from clients.
+        progress=0,
     )
     db.add(milestone)
     db.commit()
@@ -698,6 +919,8 @@ def update_milestone(
     db: Session, milestone: models.Milestone, payload: schemas.MilestoneUpdate
 ) -> models.Milestone:
     updates = payload.model_dump(exclude_unset=True)
+    # Progress is derived from linked Jira stories; never accept it from clients.
+    updates.pop("progress", None)
 
     if "team_id" in updates and updates["team_id"] is not None:
         _validate_milestone_team(db, milestone.deliverable, updates["team_id"])
@@ -731,7 +954,10 @@ def _parse_dependencies(value: Optional[str]) -> List[str]:
     return [item.strip() for item in normalized.split(",") if item.strip()]
 
 
-def import_csv(db: Session, project_id: int, raw_bytes: bytes) -> schemas.CsvImportResult:
+def import_csv(
+    db: Session, project_id: int, raw_bytes: bytes, release_id: Optional[int] = None
+) -> schemas.CsvImportResult:
+    release_id = resolve_release_id(db, project_id, release_id)
     text = raw_bytes.decode("utf-8-sig")
     reader = csv.DictReader(io.StringIO(text))
     rows = list(reader)
@@ -767,6 +993,7 @@ def import_csv(db: Session, project_id: int, raw_bytes: bytes) -> schemas.CsvImp
         try:
             deliverable = models.Deliverable(
                 project_id=project_id,
+                release_id=release_id,
                 title=title,
                 description=(row.get("description") or "").strip(),
                 team_id=team.id,
@@ -775,7 +1002,7 @@ def import_csv(db: Session, project_id: int, raw_bytes: bytes) -> schemas.CsvImp
                 current_start=_parse_date(row.get("current_start")),
                 current_end=_parse_date(row.get("current_end")),
                 status=(row.get("status") or "planned").strip() or "planned",
-                progress=int((row.get("progress") or "0").strip() or "0"),
+                progress=0,
             )
         except ValueError as exc:
             errors.append(f"Row {index}: {exc}")
@@ -799,6 +1026,7 @@ def import_csv(db: Session, project_id: int, raw_bytes: bytes) -> schemas.CsvImp
                 dependency_deliverable = db.scalar(
                     select(models.Deliverable).where(
                         models.Deliverable.project_id == project_id,
+                        models.Deliverable.release_id == release_id,
                         models.Deliverable.title == dependency_title,
                     )
                 )
@@ -819,10 +1047,22 @@ def import_csv(db: Session, project_id: int, raw_bytes: bytes) -> schemas.CsvImp
     )
 
 
-def dashboard_payload(db: Session, project_id: int) -> schemas.DashboardData:
+def dashboard_payload(
+    db: Session, project_id: int, release_id: Optional[int] = None
+) -> schemas.DashboardData:
     project = get_project(db, project_id)
     if project is None:
         raise ValueError("Project not found.")
+
+    releases = list_releases(db, project_id)
+    if release_id is None:
+        # Latest release by id, matching `default_release`.
+        selected = max(releases, key=lambda item: item.id) if releases else None
+    else:
+        selected = next((item for item in releases if item.id == release_id), None)
+        if selected is None:
+            raise ValueError("Release not found.")
+    scope_id = selected.id if selected is not None else -1
 
     teams = [
         schemas.TeamRead.model_validate(team)
@@ -830,7 +1070,7 @@ def dashboard_payload(db: Session, project_id: int) -> schemas.DashboardData:
     ]
     serialized_deliverables = [
         serialize_deliverable(deliverable)
-        for deliverable in list_deliverables(db, project_id)
+        for deliverable in list_deliverables(db, project_id, scope_id)
     ]
     summary = schemas.DashboardSummary(
         total_deliverables=len(serialized_deliverables),
@@ -840,20 +1080,48 @@ def dashboard_payload(db: Session, project_id: int) -> schemas.DashboardData:
     )
     return schemas.DashboardData(
         project=schemas.ProjectRead.model_validate(project),
+        release=schemas.ReleaseRead.model_validate(selected) if selected else None,
+        releases=[schemas.ReleaseRead.model_validate(item) for item in releases],
         teams=teams,
         deliverables=serialized_deliverables,
         summary=summary,
         key_dates=[
             schemas.ProjectKeyDateRead.model_validate(key_date)
-            for key_date in list_key_dates(db, project_id)
+            for key_date in list_key_dates(db, project_id, scope_id)
         ],
     )
 
 
+def release_cards(db: Session, project_id: int) -> List[schemas.ReleaseCard]:
+    cards: List[schemas.ReleaseCard] = []
+    for release in list_releases(db, project_id):
+        items = [
+            serialize_deliverable(deliverable)
+            for deliverable in list_deliverables(db, project_id, release.id)
+        ]
+        cards.append(
+            schemas.ReleaseCard(
+                **schemas.ReleaseRead.model_validate(release).model_dump(),
+                total_deliverables=len(items),
+                delayed_deliverables=sum(1 for item in items if item.delayed),
+                at_risk_deliverables=sum(1 for item in items if item.at_risk),
+            )
+        )
+    return cards
+
+
 def project_cards(db: Session) -> List[schemas.ProjectCard]:
     cards: List[schemas.ProjectCard] = []
+    today = date.today()
     for project in list_projects(db):
-        payload = dashboard_payload(db, project.id)
+        releases = list_releases(db, project.id)
+        # Counts roll up across every release in the workspace.
+        deliverables = [
+            serialize_deliverable(deliverable)
+            for deliverable in list_deliverables(db, project.id)
+        ]
+        dates = sorted(r.release_date for r in releases if r.release_date)
+        upcoming = [d for d in dates if d >= today]
         cards.append(
             schemas.ProjectCard(
                 id=project.id,
@@ -861,10 +1129,14 @@ def project_cards(db: Session) -> List[schemas.ProjectCard]:
                 description=project.description,
                 color=project.color,
                 is_example=project.is_example,
-                total_deliverables=payload.summary.total_deliverables,
-                delayed_deliverables=payload.summary.delayed_deliverables,
-                at_risk_deliverables=payload.summary.at_risk_deliverables,
-                total_teams=payload.summary.total_teams,
+                status=project.status,
+                created_at=project.created_at,
+                total_deliverables=len(deliverables),
+                delayed_deliverables=sum(1 for item in deliverables if item.delayed),
+                at_risk_deliverables=sum(1 for item in deliverables if item.at_risk),
+                total_teams=len(list_teams(db, project.id)),
+                total_releases=len(releases),
+                next_release_date=(upcoming or dates or [None])[0],
             )
         )
     return cards

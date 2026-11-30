@@ -304,28 +304,149 @@ class ProjectMutationTests(unittest.TestCase):
         self.assertEqual(project.name, "Alpha")
         self.assertEqual(project.description, "Original copy.")
 
-    def test_update_sets_and_clears_the_release_date(self) -> None:
+    def test_update_sets_and_clears_a_release_date(self) -> None:
+        project = self._project_with_work("Alpha")
+        release = services.create_release(
+            self.db, project.id, schemas.ReleaseCreate(name="1.0")
+        )
+
+        services.update_release(
+            self.db, release, schemas.ReleaseUpdate(release_date=date(2026, 9, 1))
+        )
+        self.assertEqual(release.release_date, date(2026, 9, 1))
+
+        # An explicit null clears the date; an omitted field leaves it alone.
+        services.update_release(self.db, release, schemas.ReleaseUpdate(name="1.0.1"))
+        self.assertEqual(release.release_date, date(2026, 9, 1))
+        services.update_release(self.db, release, schemas.ReleaseUpdate(release_date=None))
+        self.assertIsNone(release.release_date)
+
+    def test_release_status_defaults_to_planned_and_can_change(self) -> None:
+        project = self._project_with_work("Alpha")
+        release = services.create_release(
+            self.db, project.id, schemas.ReleaseCreate(name="1.0")
+        )
+        self.assertEqual(release.status, "planned")
+
+        for status in ("on_track", "at_risk", "completed", "planned"):
+            services.update_release(
+                self.db, release, schemas.ReleaseUpdate(status=status)
+            )
+            self.assertEqual(release.status, status)
+
+        # An omitted status leaves it alone.
+        services.update_release(self.db, release, schemas.ReleaseUpdate(name="1.0.1"))
+        self.assertEqual(release.status, "planned")
+
+    def test_release_status_rejects_unknown_values(self) -> None:
+        from pydantic import ValidationError
+
+        with self.assertRaises(ValidationError):
+            schemas.ReleaseCreate(name="1.0", status="active")
+        with self.assertRaises(ValidationError):
+            schemas.ReleaseUpdate(status="inactive")
+
+    def test_release_names_are_unique_per_project(self) -> None:
+        alpha = self._project_with_work("Alpha")
+        beta = self._project_with_work("Beta")
+        services.create_release(self.db, alpha.id, schemas.ReleaseCreate(name="1.0"))
+
+        services.create_release(self.db, beta.id, schemas.ReleaseCreate(name="1.0"))
+        with self.assertRaises(ValueError):
+            services.create_release(self.db, alpha.id, schemas.ReleaseCreate(name="1.0"))
+
+    def test_deliverables_and_key_dates_are_scoped_to_their_release(self) -> None:
+        project = self._project_with_work("Alpha")
+        first = services.create_release(self.db, project.id, schemas.ReleaseCreate(name="1.0"))
+        second = services.create_release(self.db, project.id, schemas.ReleaseCreate(name="2.0"))
+        team = services.list_teams(self.db, project.id)[0]
+        services.create_deliverable(
+            self.db,
+            project.id,
+            schemas.DeliverableCreate(
+                title="Only in 2.0",
+                team_id=team.id,
+                planned_start=date(2026, 8, 1),
+                planned_end=date(2026, 8, 2),
+                release_id=second.id,
+            ),
+        )
+        services.create_key_date(
+            self.db,
+            project.id,
+            schemas.ProjectKeyDateCreate(
+                name="Freeze", event_date=date(2026, 8, 1), release_id=second.id
+            ),
+        )
+
+        in_first = services.dashboard_payload(self.db, project.id, first.id)
+        in_second = services.dashboard_payload(self.db, project.id, second.id)
+
+        self.assertEqual([d.title for d in in_first.deliverables], [])
+        self.assertEqual(in_first.key_dates, [])
+        self.assertEqual([d.title for d in in_second.deliverables], ["Only in 2.0"])
+        self.assertEqual([k.name for k in in_second.key_dates], ["Freeze"])
+
+    def test_rejects_a_release_from_another_project(self) -> None:
+        alpha = self._project_with_work("Alpha")
+        beta = self._project_with_work("Beta")
+        foreign = services.create_release(self.db, beta.id, schemas.ReleaseCreate(name="1.0"))
+
+        with self.assertRaises(ValueError):
+            services.resolve_release_id(self.db, alpha.id, foreign.id)
+
+    def test_create_project_seeds_a_first_release(self) -> None:
+        project = services.create_project(
+            self.db,
+            schemas.ProjectCreate(
+                name="Gamma", release_name="GA", release_date=date(2026, 12, 1)
+            ),
+        )
+
+        releases = services.list_releases(self.db, project.id)
+        self.assertEqual([(r.name, r.release_date) for r in releases], [("GA", date(2026, 12, 1))])
+
+    def test_status_can_be_set_inactive(self) -> None:
+        project = self._project_with_work("Alpha")
+
+        services.update_project(self.db, project, schemas.ProjectUpdate(status="inactive"))
+
+        self.assertEqual(project.status, "inactive")
+        with self.assertRaises(ValueError):
+            schemas.ProjectUpdate(status="archived")
+
+    def test_promoting_an_example_can_clear_its_sample_data(self) -> None:
+        project = self._project_with_work("Alpha")
+        project.is_example = True
+        self.db.commit()
+
+        services.update_project(
+            self.db,
+            project,
+            schemas.ProjectUpdate(is_example=False, clear_sample_data=True),
+        )
+
+        self.assertFalse(project.is_example)
+        self.assertEqual(services.list_deliverables(self.db, project.id), [])
+        self.assertEqual(len(services.list_teams(self.db, project.id)), 1)
+
+    def test_promoting_an_example_keeps_data_by_default(self) -> None:
+        project = self._project_with_work("Alpha")
+        project.is_example = True
+        self.db.commit()
+
+        services.update_project(self.db, project, schemas.ProjectUpdate(is_example=False))
+
+        self.assertEqual(len(services.list_deliverables(self.db, project.id)), 2)
+
+    def test_clear_sample_data_is_ignored_for_non_example_workspaces(self) -> None:
         project = self._project_with_work("Alpha")
 
         services.update_project(
-            self.db, project, schemas.ProjectUpdate(release_date=date(2026, 9, 1))
-        )
-        self.assertEqual(project.release_date, date(2026, 9, 1))
-
-        # An explicit null is how the settings drawer clears the date; the loop
-        # used to skip every None and silently keep the old value.
-        services.update_project(self.db, project, schemas.ProjectUpdate(release_date=None))
-        self.assertIsNone(project.release_date)
-
-    def test_update_leaves_the_release_date_alone_when_omitted(self) -> None:
-        project = self._project_with_work("Alpha")
-        services.update_project(
-            self.db, project, schemas.ProjectUpdate(release_date=date(2026, 9, 1))
+            self.db, project, schemas.ProjectUpdate(color="#1d4ed8", clear_sample_data=True)
         )
 
-        services.update_project(self.db, project, schemas.ProjectUpdate(name="Alpha v2"))
-
-        self.assertEqual(project.release_date, date(2026, 9, 1))
+        self.assertEqual(len(services.list_deliverables(self.db, project.id)), 2)
 
     def test_update_rejects_duplicate_name(self) -> None:
         self._project_with_work("Alpha")
@@ -444,13 +565,52 @@ class MilestoneCrudTests(unittest.TestCase):
         self.assertIsNone(milestone.actual_date)
 
     def test_update_leaves_omitted_fields_alone(self) -> None:
-        milestone = self._create(description="Agreed with mobile.", progress=25)
+        milestone = self._create(description="Agreed with mobile.")
 
-        services.update_milestone(self.db, milestone, schemas.MilestoneUpdate(progress=60))
+        services.update_milestone(self.db, milestone, schemas.MilestoneUpdate(status="blocked"))
 
-        self.assertEqual(milestone.progress, 60)
+        self.assertEqual(milestone.status, "blocked")
         self.assertEqual(milestone.description, "Agreed with mobile.")
         self.assertEqual(milestone.target_date, date(2026, 7, 4))
+
+    def test_progress_is_never_accepted_from_clients(self) -> None:
+        milestone = self._create(progress=25)
+        self.assertEqual(milestone.progress, 0)
+
+        services.update_milestone(self.db, milestone, schemas.MilestoneUpdate(progress=60))
+        self.assertEqual(milestone.progress, 0)
+
+    def test_progress_is_the_share_of_linked_stories_that_are_done(self) -> None:
+        milestone = self._create()
+        self.assertEqual(services.compute_milestone_progress(self.db, milestone.id), 0)
+
+        rows = [
+            ("SNA-1", "Story", "Done"),
+            ("SNA-2", "Story", "In Progress"),
+            ("SNA-3", "Epic", "Done"),  # epics never count
+        ]
+        for key, issue_type, category in rows:
+            issue = models.JiraIssue(
+                jira_key=key,
+                jira_url=f"https://example.atlassian.net/browse/{key}",
+                issue_type=issue_type,
+                status_category=category,
+                synced_at=datetime(2026, 8, 1, 12, 0, 0),
+            )
+            self.db.add(issue)
+            self.db.flush()
+            self.db.add(
+                models.MilestoneJiraLink(
+                    milestone_id=milestone.id,
+                    jira_issue_id=issue.id,
+                    linked_at=datetime(2026, 8, 1, 12, 0, 0),
+                )
+            )
+        self.db.commit()
+
+        services.recalc_milestone_progress(self.db, milestone.id)
+        self.db.commit()
+        self.assertEqual(milestone.progress, 50)
 
     def test_deliverables_carry_their_milestones_sorted_by_target_date(self) -> None:
         self._create(title="Client generated", target_date=date(2026, 7, 8))
@@ -570,6 +730,102 @@ class ExampleWorkspaceFlagTests(unittest.TestCase):
         cards = {card.name: card.is_example for card in services.project_cards(self.db)}
 
         self.assertEqual(cards, {"Demo": True, "Customer Work": False})
+
+    def test_new_projects_get_a_utc_created_at(self) -> None:
+        services.create_project(
+            self.db, schemas.ProjectCreate(name="Fresh", description="")
+        )
+
+        card = next(c for c in services.project_cards(self.db) if c.name == "Fresh")
+
+        self.assertIsNotNone(card.created_at)
+        self.assertEqual(card.created_at.utcoffset().total_seconds(), 0)
+
+
+class DeliverableJiraLabelTests(unittest.TestCase):
+    """The label and its date window round-trip through create and update."""
+
+    def setUp(self) -> None:
+        self.engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=self.engine)
+        self.db: Session = sessionmaker(bind=self.engine)()
+        self.project = models.Project(name="Alpha", description="", color="#0f766e")
+        self.db.add(self.project)
+        self.db.flush()
+        self.team = models.Team(project_id=self.project.id, name="Platform", color="#0f766e")
+        self.db.add(self.team)
+        self.db.commit()
+
+    def tearDown(self) -> None:
+        self.db.close()
+        Base.metadata.drop_all(bind=self.engine)
+        self.engine.dispose()
+
+    def _payload(self, **extra) -> schemas.DeliverableCreate:
+        return schemas.DeliverableCreate(
+            title="Login",
+            team_id=self.team.id,
+            planned_start=date(2026, 7, 1),
+            planned_end=date(2026, 7, 10),
+            **extra,
+        )
+
+    def test_label_round_trips_and_is_trimmed(self) -> None:
+        created = services.create_deliverable(
+            self.db,
+            self.project.id,
+            self._payload(
+                jira_label="  feat-login ",
+                jira_label_project_key="PM",
+                jira_label_from=date(2026, 7, 1),
+                jira_label_to=date(2026, 9, 30),
+            ),
+        )
+
+        read = services.serialize_deliverable(created)
+        self.assertEqual(read.jira_label, "feat-login")
+        self.assertEqual(read.jira_label_project_key, "PM")
+        self.assertEqual(read.jira_label_from, date(2026, 7, 1))
+        self.assertEqual(read.jira_label_to, date(2026, 9, 30))
+
+    def test_blank_label_becomes_null_on_update(self) -> None:
+        created = services.create_deliverable(
+            self.db, self.project.id, self._payload(jira_label="feat-login")
+        )
+
+        updated = services.update_deliverable(
+            self.db,
+            self.project.id,
+            created,
+            schemas.DeliverableUpdate(jira_label="   "),
+        )
+
+        self.assertIsNone(updated.jira_label)
+
+    def test_inverted_range_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            services.create_deliverable(
+                self.db,
+                self.project.id,
+                self._payload(
+                    jira_label_from=date(2026, 9, 30), jira_label_to=date(2026, 7, 1)
+                ),
+            )
+
+    def test_update_checks_range_against_stored_bound(self) -> None:
+        created = services.create_deliverable(
+            self.db,
+            self.project.id,
+            self._payload(jira_label_from=date(2026, 7, 1), jira_label_to=date(2026, 9, 30)),
+        )
+
+        with self.assertRaises(ValueError):
+            services.update_deliverable(
+                self.db,
+                self.project.id,
+                created,
+                schemas.DeliverableUpdate(jira_label_to=date(2026, 6, 1)),
+            )
 
 
 if __name__ == "__main__":

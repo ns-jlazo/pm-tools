@@ -15,8 +15,9 @@ const STATUS_FILTER_PREFIX = "pm-tool.jira-status-filter.";
 const DEFAULT_PROJECT = {
   name: "",
   description: "",
-  color: "#0f766e",
+  color: "#1d4ed8",
   is_example: false,
+  release_name: "Release 1",
   release_date: "",
 };
 // A named date drawn on the timeline beside the release marker.
@@ -38,6 +39,10 @@ const DEFAULT_DELIVERABLE = {
   dependency_ids: [],
   contributor_team_ids: [],
   jira_keys: [],
+  jira_label: "",
+  jira_label_project_key: "",
+  jira_label_from: "",
+  jira_label_to: "",
 };
 // A milestone is a piece of a deliverable: one target date instead of a
 // planned/current window, and no dependencies or contributing teams.
@@ -85,6 +90,38 @@ function startOfDay(value) {
     return next;
   }
   return new Date(`${value}T00:00:00`);
+}
+
+// Calendar quarters, as ISO dates (local — toISOString would shift the day).
+function isoDate(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function quarterRange(year, quarter) {
+  const firstMonth = (quarter - 1) * 3;
+  return {
+    from: isoDate(new Date(year, firstMonth, 1)),
+    to: isoDate(new Date(year, firstMonth + 3, 0)),
+  };
+}
+
+// "Q3 2026" for an ISO date, "" when there is none.
+function quarterOf(value) {
+  if (!value) return "";
+  const date = startOfDay(value);
+  return `Q${Math.floor(date.getMonth() / 3) + 1} ${date.getFullYear()}`;
+}
+
+// The window a saved from/to pair represents, for the picker's quarter control.
+function quarterSelection(from, to) {
+  if (!from && !to) return { mode: "all", year: new Date().getFullYear(), quarter: 0 };
+  for (let quarter = 1; quarter <= 4; quarter += 1) {
+    const year = from ? startOfDay(from).getFullYear() : new Date().getFullYear();
+    const range = quarterRange(year, quarter);
+    if (range.from === from && range.to === to) return { mode: "quarter", year, quarter };
+  }
+  return { mode: "custom", year: new Date().getFullYear(), quarter: 0 };
 }
 
 function differenceInDays(start, end) {
@@ -225,6 +262,75 @@ function writeStored(key, value) {
 // statuses the user has explicitly toggled, so anything in Jira's `done`
 // category is hidden with zero clicks and a status that shows up later still
 // inherits that default.
+// Surface-only label check: asks the server which labelled deliverables have
+// Jira stories that are not linked yet. It never links anything; the badge it
+// feeds just opens the picker. The server throttles by JIRA_SYNC_TTL_SECONDS, and
+// every failure is soft — a missing Jira config must not break the app.
+const LABEL_SYNC_REFOCUS_MS = 60 * 1000;
+
+function useLabelSync(projectId, onMessage) {
+  const [byDeliverable, setByDeliverable] = useState({});
+  const [checking, setChecking] = useState(false);
+  const lastRun = useRef(0);
+
+  const run = async ({ force = false, deliverableId = null, announce = false } = {}) => {
+    if (!projectId) return;
+    lastRun.current = Date.now();
+    setChecking(true);
+    try {
+      const query =
+        `force=${force ? "true" : "false"}` + (deliverableId ? `&deliverable_id=${deliverableId}` : "");
+      const payload = await api(`/api/projects/${projectId}/jira/label-sync?${query}`, {
+        method: "POST",
+      });
+      if (payload.error) {
+        if (announce) onMessage(payload.error, "error");
+        return;
+      }
+      setByDeliverable((current) => {
+        // A whole-project run is authoritative (labels may have been removed); a
+        // single-deliverable run only updates its own entry.
+        const next = deliverableId ? { ...current } : {};
+        for (const item of payload.results || []) next[item.deliverable_id] = item;
+        return next;
+      });
+      if (announce) {
+        const total = (payload.results || []).reduce((sum, item) => sum + item.new_count, 0);
+        onMessage(
+          total
+            ? `${total} new Jira ${total === 1 ? "story" : "stories"} found for labelled deliverables.`
+            : "No new Jira stories for labelled deliverables.",
+          "success"
+        );
+      }
+    } catch (err) {
+      if (announce) onMessage(err.message, "error");
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  // On opening a project the dashboard has already rendered; the badges fill
+  // in when this resolves.
+  useEffect(() => {
+    setByDeliverable({});
+    run();
+  }, [projectId]);
+
+  // People leave a project open all day: re-check when the tab comes back.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastRun.current > LABEL_SYNC_REFOCUS_MS) {
+        run();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [projectId]);
+
+  return { byDeliverable, checking, run };
+}
+
 function useJiraStatusFilter(projectId) {
   const storageKey = `${STATUS_FILTER_PREFIX}${projectId}`;
   const [overrides, setOverrides] = useState(() => readStored(storageKey, {}));
@@ -323,6 +429,190 @@ function BackArrowIcon() {
   `;
 }
 
+const JIRA_PAGE_SIZE = 10;
+const JIRA_CHIPS_KEY = "pm-tool.jira-search-chips";
+// Quick JQL scoping chips. Adding a project or issue type is one line here.
+const JIRA_CHIPS = [
+  { id: "project:SNA", kind: "project", value: "SNA", label: "project = SNA" },
+  { id: "project:PESRE", kind: "project", value: "PESRE", label: "project = PESRE" },
+  { id: "type:Epic", kind: "type", value: "Epic", label: "issueType = Epic" },
+  { id: "type:Story", kind: "type", value: "Story", label: "issueType = Story" },
+];
+// SNA is the team's home Jira project, so it starts selected.
+const JIRA_DEFAULT_CHIPS = ["project:SNA"];
+
+function chipClause(kind, field, quote, activeIds) {
+  const values = JIRA_CHIPS.filter(
+    (chip) => chip.kind === kind && activeIds.includes(chip.id)
+  ).map((chip) => (quote ? `"${chip.value}"` : chip.value));
+  if (!values.length) return "";
+  return values.length === 1 ? `${field} = ${values[0]}` : `${field} in (${values.join(", ")})`;
+}
+
+// Chips scope the search, so they AND with whatever the user typed. A typed
+// JQL's trailing ORDER BY has to stay last, hence the split.
+function buildJiraQuery(activeIds, rawJql, rawKeyword, lockedType) {
+  const jql = (rawJql || "").trim();
+  const keyword = (rawKeyword || "").trim();
+  // A pasted key is a direct lookup; scoping it to a project would hide it.
+  if (!jql && keyword && ISSUE_KEY_PATTERN.test(keyword)) {
+    return `issuekey = "${keyword.toUpperCase()}"${lockedType ? ` AND issuetype = ${lockedType}` : ""}`;
+  }
+  // A locked type overrides whatever type chips are stored or selected.
+  const scope = [
+    chipClause("project", "project", true, activeIds),
+    lockedType ? `issuetype = ${lockedType}` : chipClause("type", "issuetype", false, activeIds),
+  ].filter(Boolean);
+  let order = "ORDER BY updated DESC";
+  let base = "";
+  if (jql) {
+    const match = jql.match(/^(.*?)\s*\border\s+by\b(.*)$/is);
+    base = match ? match[1].trim() : jql;
+    if (match) order = `ORDER BY${match[2]}`;
+  } else if (keyword) {
+    base = `text ~ "${keyword.replace(/"/g, '\\"')}"`;
+  }
+  if (base) scope.push(scope.length ? `(${base})` : base);
+  return scope.length ? `${scope.join(" AND ")} ${order}` : "";
+}
+
+function pageOf(items, page) {
+  const last = Math.max(0, Math.ceil(items.length / JIRA_PAGE_SIZE) - 1);
+  const index = Math.min(page, last);
+  const from = index * JIRA_PAGE_SIZE;
+  return { index, items: items.slice(from, from + JIRA_PAGE_SIZE), from, hasNext: index < last };
+}
+
+function JiraPager({ index, from, count, total, hasNext, busy, onPrev, onNext }) {
+  if (index === 0 && !hasNext) return null;
+  return html`
+    <div className="jira-pager">
+      <button type="button" className="button-secondary" disabled=${busy || index === 0} onClick=${onPrev}>
+        ‹ Previous
+      </button>
+      <span className="help-text">Page ${index + 1} · showing ${from + 1}–${from + count}${total ? ` of ${Math.max(total, from + count)}` : ""}</span>
+      <button type="button" className="button-primary" disabled=${busy || !hasNext} onClick=${onNext}>
+        Next page ›
+      </button>
+    </div>
+  `;
+}
+
+// An epic's heading with its stories underneath; click the heading to fold the
+// stories away. Open by default so nothing is hidden until the user asks.
+function EpicGroup({ className, headingClassName, heading, children }) {
+  const [open, setOpen] = useState(true);
+  return html`
+    <div className=${`${className} ${open ? "" : "epic-collapsed"}`}>
+      <div className=${headingClassName}>
+        <button
+          type="button"
+          className="epic-toggle"
+          aria-expanded=${open}
+          onClick=${() => setOpen((value) => !value)}
+          title=${open ? "Collapse stories" : "Expand stories"}
+        >
+          <span className="epic-chevron" aria-hidden="true">${open ? "▾" : "▸"}</span>
+          ${heading}
+        </button>
+      </div>
+      ${open ? children : null}
+    </div>
+  `;
+}
+
+function isEpicIssue(issue) {
+  return ((issue && issue.issue_type) || "").toLowerCase() === "epic";
+}
+
+function JiraResultRow({ issue, linked, selected, onToggle, onLink, submitting }) {
+  return html`
+    <div className=${`jira-result-row ${selected ? "selected" : ""}`}>
+      <div className="jira-result-main">
+        ${onToggle
+          ? html`<input
+              type="checkbox"
+              className="jira-select-box"
+              aria-label=${`Select ${issue.key}`}
+              checked=${selected}
+              disabled=${linked}
+              onChange=${() => onToggle(issue)}
+            />`
+          : null}
+        <a className="jira-result-key" href=${issue.url} target="_blank" rel="noreferrer">${issue.key}</a>
+        <span className=${jiraStatusClass(issue.status_category)}>${issue.status}</span>
+        <span className="jira-result-type">${issue.issue_type}</span>
+        ${linked ? html`<span className="tiny-pill">Linked</span>` : null}
+        ${onToggle && isEpicIssue(issue)
+          ? html`<span className="tiny-pill" title="Linking an epic links every story under it">Epic — links all its stories</span>`
+          : null}
+      </div>
+      <div className="jira-result-summary">${issue.summary}</div>
+      ${onLink
+        ? html`<div className="actions">
+            <button className="button-primary" type="button" disabled=${submitting || linked} onClick=${() => onLink(issue)}>
+              ${linked ? "Linked" : "Link"}
+            </button>
+          </div>`
+        : null}
+    </div>
+  `;
+}
+
+// One "By label" result: selectable, with a pill saying whether the story is new,
+// already on this deliverable, or held by another one (selectable, with a warning).
+function JiraLabelRow({ issue, linkedHere, selected, onToggle }) {
+  const elsewhere = issue.linked_in || [];
+  const quarter = quarterOf(issue.effective_end);
+  return html`
+    <div className=${`jira-result-row ${selected ? "selected" : ""}`}>
+      <div className="jira-result-main">
+        <input
+          type="checkbox"
+          className="jira-select-box"
+          aria-label=${`Select ${issue.key}`}
+          checked=${selected}
+          disabled=${linkedHere}
+          onChange=${() => onToggle(issue)}
+        />
+        <a className="jira-result-key" href=${issue.url} target="_blank" rel="noreferrer">${issue.key}</a>
+        <span className=${jiraStatusClass(issue.status_category)}>${issue.status}</span>
+        ${linkedHere
+          ? html`<span className="tiny-pill">Linked here</span>`
+          : elsewhere.length
+          ? html`<span
+              className="tiny-pill jira-linked-elsewhere"
+              title="Linking it here as well is allowed, but the story will count toward both."
+            >Linked to “${elsewhere.map((item) => item.title).join("”, “")}”</span>`
+          : html`<span className="tiny-pill jira-new-pill">New</span>`}
+      </div>
+      <div className="jira-result-summary">${issue.summary}</div>
+      <div className="help-text">
+        ${issue.epic_key ? html`<span>${issue.epic_key}${issue.epic_summary ? ` · ${issue.epic_summary}` : ""}</span>` : "No epic"}
+        ${quarter ? html`<span> · ${quarter}</span>` : html`<span> · undated</span>`}
+      </div>
+    </div>
+  `;
+}
+
+function JiraSelectionBar({ visible, selected, alreadyLinked, submitting, onSelectPage, onClear, onLink }) {
+  const pageSelectable = visible.filter((issue) => !alreadyLinked.has(issue.key));
+  const count = Object.keys(selected).length;
+  if (!pageSelectable.length && !count) return null;
+  return html`
+    <div className="jira-selection-bar">
+      <button type="button" className="button-secondary" disabled=${!pageSelectable.length} onClick=${() => onSelectPage(pageSelectable)}>
+        Select all on this page
+      </button>
+      <button type="button" className="button-secondary" disabled=${!count} onClick=${onClear}>Clear</button>
+      <span className="help-text">${count} selected</span>
+      <button type="button" className="button-primary" disabled=${submitting || !count} onClick=${onLink}>
+        Link ${count} selected
+      </button>
+    </div>
+  `;
+}
+
 function JiraPickerModal({
   title,
   teams,
@@ -335,10 +625,17 @@ function JiraPickerModal({
   epicKeys,
   statusFilter,
   linkedKeys,
+  projectId,
+  initialLabel,
+  initialMode,
+  preselectKeys,
+  onSetLabel,
+  initialChips,
+  lockedType,
 }) {
   const hasEpics = Boolean(epicKeys && epicKeys.length);
   const canBulkLink = typeof onLinkMany === "function";
-  const [mode, setMode] = useState(hasEpics ? "epics" : "search");
+  const [mode, setMode] = useState(initialMode || (hasEpics ? "epics" : "search"));
   const [jql, setJql] = useState("");
   const [keyword, setKeyword] = useState("");
   const [results, setResults] = useState([]);
@@ -349,19 +646,43 @@ function JiraPickerModal({
   const [searched, setSearched] = useState(false);
   const [epicGroups, setEpicGroups] = useState(null);
   const [loadingEpics, setLoadingEpics] = useState(false);
-  const [label, setLabel] = useState("");
-  const [labelProjectKey, setLabelProjectKey] = useState("");
+  const saved = initialLabel || {};
+  const [label, setLabel] = useState(saved.label || "");
+  const [labelProjectKey, setLabelProjectKey] = useState(saved.projectKey || "");
+  // The quarter / custom window the label search is limited to. `range` is what
+  // is sent (and later saved with the label); `quarterPick` is just the control.
+  const [range, setRange] = useState({ from: saved.from || "", to: saved.to || "" });
+  const [quarterPick, setQuarterPick] = useState(() =>
+    quarterSelection(saved.from || "", saved.to || "")
+  );
+  const [hideUndated, setHideUndated] = useState(false);
+  const [labelSelected, setLabelSelected] = useState({});
+  const [labelSetNote, setLabelSetNote] = useState("");
   const [labelOptions, setLabelOptions] = useState([]);
   const [labelResult, setLabelResult] = useState(null);
   const [labelSearching, setLabelSearching] = useState(false);
   const [labelHint, setLabelHint] = useState("");
   const alreadyLinked = new Set(linkedKeys || []);
+  const [chips, setChips] = useState(() => initialChips || readStored(JIRA_CHIPS_KEY, JIRA_DEFAULT_CHIPS));
+  // When the picker is locked to one issue type, type chips are not offered.
+  const visibleChips = lockedType ? JIRA_CHIPS.filter((chip) => chip.kind !== "type") : JIRA_CHIPS;
+  // Search paging is token based (Jira's /search/jql has no offset): tokens[i]
+  // fetches page i, so Previous is just a lower index.
+  const [pageTokens, setPageTokens] = useState([null]);
+  const [pageIndex, setPageIndex] = useState(0);
+  const [nextToken, setNextToken] = useState(null);
+  const [searchTotal, setSearchTotal] = useState(null);
+  const [activeQuery, setActiveQuery] = useState("");
+  const [epicPage, setEpicPage] = useState(0);
+  const [labelPage, setLabelPage] = useState(0);
+  // key -> issue, kept across pages until the query changes.
+  const [selected, setSelected] = useState({});
 
   // Every search in here runs on a submit event, and one caller (the create
   // deliverable panel) renders this modal from inside its own <form>. Chrome
   // does not bubble a nested form's submit event out to React's delegated
   // listener, so onSubmit never fired, nothing called preventDefault, and the
-  // browser did a native GET that reloaded the app back to the landing page.
+  // browser did a native GET that reloaded the app back to the dashboard.
   // The modal is portalled out of the DOM tree below, which fixes the native
   // event; stopPropagation keeps the *synthetic* event — which still travels up
   // the React tree, portal or not — from also submitting that outer form.
@@ -394,8 +715,9 @@ function JiraPickerModal({
     return () => window.clearTimeout(handle);
   }, [mode, label, labelProjectKey]);
 
-  const runLabelSearch = async (event) => {
+  const runLabelSearch = async (event, rangeOverride) => {
     takeOver(event);
+    const window_ = rangeOverride || range;
     const cleaned = label.trim();
     if (!cleaned) {
       setError("Pick or type a Jira label to search.");
@@ -404,19 +726,32 @@ function JiraPickerModal({
     setError("");
     setLabelSearching(true);
     try {
-      const payload = await api(
-        `/api/jira/labels/issues?label=${encodeURIComponent(cleaned)}` +
-          `&project_key=${encodeURIComponent(labelProjectKey.trim())}&limit=100`
-      );
+      const params =
+        `label=${encodeURIComponent(cleaned)}` +
+        `&project_key=${encodeURIComponent(labelProjectKey.trim())}&limit=500` +
+        (window_.from ? `&date_from=${window_.from}` : "") +
+        (window_.to ? `&date_to=${window_.to}` : "") +
+        (projectId ? `&project_id=${projectId}` : "");
+      const payload = await api(`/api/jira/labels/issues?${params}`);
       setLabelResult(payload);
+      setLabelPage(0);
       if (statusFilter) statusFilter.registerStatuses(payload.issues || []);
+      // Pre-select what the caller asked for (the "N new" badge), else nothing:
+      // linking is always the user's explicit pick.
+      const wanted = new Set(preselectKeys || []);
+      const next = {};
+      for (const issue of payload.issues || []) {
+        if (wanted.has(issue.key) && !alreadyLinked.has(issue.key)) next[issue.key] = true;
+      }
+      setLabelSelected(next);
       if (!(payload.issues || []).length) {
         // A healthy Jira plus zero rows used to clear the error and say nothing.
         // The usual cause is a label that lives in another Jira project.
         setError(
           (await jiraTrouble()) ||
-            `No issues in Jira project ${payload.project_key} carry the label “${payload.label}”. ` +
-              `Check the spelling, or change the Jira project if the label belongs to a different one.`
+            `No issues in Jira project ${payload.project_key} carry the label “${payload.label}”` +
+              `${window_.from || window_.to ? " in that date range" : ""}. ` +
+              `Check the spelling, the date range, or change the Jira project if the label belongs to a different one.`
         );
       }
     } catch (err) {
@@ -427,14 +762,67 @@ function JiraPickerModal({
     }
   };
 
+  // Changing the window re-runs the search, so the list always matches the control.
+  const applyRange = (nextPick, nextRange) => {
+    setQuarterPick(nextPick);
+    setRange(nextRange);
+    setLabelSetNote("");
+    if (label.trim()) runLabelSearch(null, nextRange);
+  };
+  const pickQuarter = (quarter) =>
+    applyRange(
+      { ...quarterPick, mode: "quarter", quarter },
+      quarterRange(quarterPick.year, quarter)
+    );
+  const pickYear = (year) =>
+    quarterPick.mode === "quarter"
+      ? applyRange({ ...quarterPick, year }, quarterRange(year, quarterPick.quarter))
+      : setQuarterPick({ ...quarterPick, year });
+
+  // Opened from a deliverable that already has a label (or its "N new" badge):
+  // show its stories straight away.
+  useEffect(() => {
+    if (initialMode === "label" && saved.label) runLabelSearch(null);
+  }, []);
+
+  const setAsDeliverableLabel = () => {
+    const cleaned = label.trim();
+    if (!cleaned || typeof onSetLabel !== "function") return;
+    onSetLabel({
+      label: cleaned,
+      projectKey: labelProjectKey.trim(),
+      from: range.from,
+      to: range.to,
+    });
+    setLabelSetNote(`“${cleaned}” will be saved as this deliverable's label — save the deliverable to keep it.`);
+  };
+
   const labelIssues = (labelResult && labelResult.issues) || [];
-  const labelVisible = statusFilter ? statusFilter.apply(labelIssues) : labelIssues;
+  const labelStatusVisible = statusFilter ? statusFilter.apply(labelIssues) : labelIssues;
+  const labelUndatedCount = labelStatusVisible.filter((issue) => issue.undated).length;
+  const labelVisible = hideUndated
+    ? labelStatusVisible.filter((issue) => !issue.undated)
+    : labelStatusVisible;
   const labelHidden = labelIssues.length - labelVisible.length;
   const labelToLink = labelVisible.filter((issue) => !alreadyLinked.has(issue.key));
+  // "New" = not linked to this deliverable and not linked to another one either.
+  const labelNew = labelToLink.filter((issue) => !(issue.linked_in || []).length);
+  const labelSelectedKeys = Object.keys(labelSelected).filter((key) => labelSelected[key]);
+  const toggleLabelIssue = (issue) =>
+    setLabelSelected((current) => ({ ...current, [issue.key]: !current[issue.key] }));
   // Derived from every story the label returned, so toggling the status filter
   // does not move the number the deliverable's progress is seeded with.
   const labelInProgress = labelIssues.filter(isInProgressIssue).length;
   const labelProgress = progressFromIssues(labelIssues);
+
+  const epicEntries = (epicGroups || []).flatMap((group) =>
+    (statusFilter ? statusFilter.apply(group.issues) : group.issues).map((issue) => ({
+      epicKey: group.epicKey,
+      issue,
+    }))
+  );
+  const epicPaged = pageOf(epicEntries, epicPage);
+  const labelPaged = pageOf(labelVisible, labelPage);
 
   const loadEpicStories = async () => {
     setLoadingEpics(true);
@@ -450,6 +838,7 @@ function JiraPickerModal({
         })
       );
       setEpicGroups(groups);
+      setEpicPage(0);
       if (statusFilter) {
         statusFilter.registerStatuses(groups.flatMap((group) => group.issues));
       }
@@ -459,36 +848,31 @@ function JiraPickerModal({
   };
 
   useEffect(() => {
+    setSelected({});
+  }, [mode]);
+
+  useEffect(() => {
     if (mode === "epics" && epicGroups === null && hasEpics && !loadingEpics) {
       loadEpicStories();
     }
   }, [mode]);
 
-  const runSearch = async (event) => {
-    takeOver(event);
-    const trimmedJql = jql.trim();
-    const trimmedKeyword = keyword.trim();
-    let query = trimmedJql;
-    if (!query && trimmedKeyword) {
-      const safe = trimmedKeyword.replace(/"/g, '\\"');
-      // `text ~` never matches an issue key, so a pasted key like SNA-28969
-      // would silently return zero rows. Detect that shape and look it up.
-      query = ISSUE_KEY_PATTERN.test(trimmedKeyword)
-        ? `issuekey = "${trimmedKeyword.toUpperCase()}"`
-        : `text ~ "${safe}" ORDER BY updated DESC`;
-    }
-    if (!query) {
-      setError("Enter a JQL query or a keyword to search.");
-      return;
-    }
+  const fetchSearchPage = async (query, tokens, index) => {
     setError("");
     setSearching(true);
     try {
-      const payload = await api(`/api/jira/search?jql=${encodeURIComponent(query)}&limit=25`);
+      const token = tokens[index];
+      const payload = await api(
+        `/api/jira/search?jql=${encodeURIComponent(query)}&limit=${JIRA_PAGE_SIZE}` +
+          (token ? `&next_page_token=${encodeURIComponent(token)}` : "")
+      );
       const issues = payload.issues || [];
       setResults(issues);
       setSearched(true);
-      if (!issues.length) setError(await jiraTrouble());
+      setPageIndex(index);
+      if (index === 0) setSearchTotal(payload.total || null);
+      setNextToken(payload.is_last ? null : payload.next_page_token || null);
+      if (!issues.length && index === 0) setError(await jiraTrouble());
     } catch (err) {
       setError(await describeJiraFailure(err));
       setResults([]);
@@ -497,6 +881,59 @@ function JiraPickerModal({
       setSearching(false);
     }
   };
+
+  // A new query starts over: back to page 1 and nothing selected.
+  const startSearch = (activeChips) => {
+    const query = buildJiraQuery(activeChips, jql, keyword, lockedType);
+    if (!query) {
+      setError("Enter a JQL query or a keyword, or select a project/type chip.");
+      return;
+    }
+    setActiveQuery(query);
+    setPageTokens([null]);
+    setSearchTotal(null);
+    setSelected({});
+    return fetchSearchPage(query, [null], 0);
+  };
+
+  const runSearch = (event) => {
+    takeOver(event);
+    return startSearch(chips);
+  };
+
+  const toggleChip = (id) => {
+    const next = chips.includes(id) ? chips.filter((chip) => chip !== id) : [...chips, id];
+    // A locked picker's chip choices are not the user's saved story-search defaults.
+    if (!lockedType) writeStored(JIRA_CHIPS_KEY, next);
+    setChips(next);
+    if (searched) startSearch(next);
+  };
+
+  const goToSearchPage = (delta) => {
+    const target = pageIndex + delta;
+    const tokens = [...pageTokens];
+    if (delta > 0) tokens[target] = nextToken;
+    setPageTokens(tokens);
+    return fetchSearchPage(activeQuery, tokens, target);
+  };
+
+  const toggleSelected = (issue) => {
+    setSelected((current) => {
+      const next = { ...current };
+      if (next[issue.key]) delete next[issue.key];
+      else next[issue.key] = issue;
+      return next;
+    });
+  };
+  const selectPage = (issues) =>
+    setSelected((current) => {
+      const next = { ...current };
+      for (const issue of issues) next[issue.key] = issue;
+      return next;
+    });
+  // Hand-picked stories do not seed the deliverable's progress (null), unlike
+  // a whole-label link where "N in progress" is a meaningful signal.
+  const linkSelected = () => onLinkMany(Object.keys(selected), null);
 
   const validateKey = async (event) => {
     takeOver(event);
@@ -509,6 +946,11 @@ function JiraPickerModal({
     setSearching(true);
     try {
       const issue = await api(`/api/jira/issues/${encodeURIComponent(key)}`);
+      if (lockedType && (issue.issue_type || "").toLowerCase() !== lockedType.toLowerCase()) {
+        setError(`${issue.key} is a ${issue.issue_type || "different issue type"}, not an ${lockedType}. Only ${lockedType}s can be linked here.`);
+        setPickedIssue(null);
+        return;
+      }
       setPickedIssue(issue);
     } catch (err) {
       setError(await describeJiraFailure(err));
@@ -519,6 +961,12 @@ function JiraPickerModal({
   };
 
   const confirmLink = (issue) => {
+    // Work items hold stories only: an epic is expanded to its stories server-side,
+    // which only the bulk endpoint does.
+    if (canBulkLink && isEpicIssue(issue)) {
+      onLinkMany([issue.key], null);
+      return;
+    }
     const payload = { jira_key: issue.key };
     if (teams && selectedTeamId) {
       payload.team_id = Number(selectedTeamId);
@@ -529,15 +977,8 @@ function JiraPickerModal({
   // Portalled to <body>: the backdrop is position: fixed anyway, and mounting
   // it outside the caller's markup keeps the picker's own forms from ever
   // becoming nested forms (see `takeOver`).
-  return createPortal(
-    html`
-    <div className="jira-modal-backdrop" role="dialog" aria-modal="true" onClick=${onClose}>
-      <div className="jira-modal" onClick=${(event) => event.stopPropagation()}>
-        <header className="jira-modal-header">
-          <h3>${title}</h3>
-          <button className="button-secondary" type="button" onClick=${onClose}>Close</button>
-        </header>
-
+  return html`
+    <${SideDrawer} title=${title} wide top onClose=${onClose}>
         <div className="jira-modal-tabs">
           ${hasEpics
             ? html`
@@ -547,17 +988,6 @@ function JiraPickerModal({
                   onClick=${() => setMode("epics")}
                 >
                   From linked epics
-                </button>
-              `
-            : null}
-          ${canBulkLink
-            ? html`
-                <button
-                  type="button"
-                  className=${`jira-tab ${mode === "label" ? "active" : ""}`}
-                  onClick=${() => setMode("label")}
-                >
-                  By label
                 </button>
               `
             : null}
@@ -575,6 +1005,17 @@ function JiraPickerModal({
           >
             Search by Jira Ticket ID
           </button>
+          ${canBulkLink
+            ? html`
+                <button
+                  type="button"
+                  className=${`jira-tab ${mode === "label" ? "active" : ""}`}
+                  onClick=${() => setMode("label")}
+                >
+                  Search by Jira label
+                </button>
+              `
+            : null}
         </div>
 
         ${teams && teams.length
@@ -607,61 +1048,68 @@ function JiraPickerModal({
                 ? html`<div className="help-text">Loading stories from linked epics…</div>`
                 : html`
                     <div className="jira-epic-picker">
+                      ${canBulkLink
+                        ? html`<${JiraSelectionBar}
+                            visible=${epicPaged.items.map((entry) => entry.issue)}
+                            selected=${selected}
+                            alreadyLinked=${alreadyLinked}
+                            submitting=${submitting}
+                            onSelectPage=${selectPage}
+                            onClear=${() => setSelected({})}
+                            onLink=${linkSelected}
+                          />`
+                        : null}
                       ${(epicGroups || []).map((group) => {
-                        const visible = statusFilter
-                          ? statusFilter.apply(group.issues)
-                          : group.issues;
-                        const hidden = group.issues.length - visible.length;
+                        const pageRows = epicPaged.items.filter((entry) => entry.epicKey === group.epicKey);
+                        const visibleCount = epicEntries.filter((entry) => entry.epicKey === group.epicKey).length;
+                        const hidden = group.issues.length - visibleCount;
+                        if (!pageRows.length && !group.error && visibleCount) return null;
                         return html`
-                          <div className="jira-epic-picker-group" key=${group.epicKey}>
-                            <div className="jira-epic-picker-heading">
+                          <${EpicGroup}
+                            key=${group.epicKey}
+                            className="jira-epic-picker-group"
+                            headingClassName="jira-epic-picker-heading"
+                            heading=${html`
                               <strong>${group.epicKey}</strong>
-                              <span className="tiny-pill">${visible.length}</span>
+                              <span className="tiny-pill">${visibleCount}</span>
                               ${hidden
                                 ? html`<span className="help-text">${hidden} hidden by filter</span>`
                                 : null}
-                            </div>
+                            `}
+                          >
                             ${group.error
                               ? html`<div className="jira-modal-error">${group.error}</div>`
-                              : visible.length
-                                ? visible.map((issue) => {
-                                    const linked = alreadyLinked.has(issue.key);
-                                    return html`
-                                      <div className="jira-result-row" key=${issue.key}>
-                                        <div className="jira-result-main">
-                                          <a
-                                            className="jira-result-key"
-                                            href=${issue.url}
-                                            target="_blank"
-                                            rel="noreferrer"
-                                          >${issue.key}</a>
-                                          <span className=${jiraStatusClass(issue.status_category)}>
-                                            ${issue.status}
-                                          </span>
-                                          <span className="jira-result-type">${issue.issue_type}</span>
-                                        </div>
-                                        <div className="jira-result-summary">${issue.summary}</div>
-                                        <div className="actions">
-                                          <button
-                                            className="button-primary"
-                                            type="button"
-                                            disabled=${submitting || linked}
-                                            onClick=${() => confirmLink(issue)}
-                                          >
-                                            ${linked ? "Linked" : "Link"}
-                                          </button>
-                                        </div>
-                                      </div>
-                                    `;
-                                  })
+                              : pageRows.length
+                                ? pageRows.map(
+                                    ({ issue }) => html`
+                                      <${JiraResultRow}
+                                        key=${issue.key}
+                                        issue=${issue}
+                                        linked=${alreadyLinked.has(issue.key)}
+                                        selected=${Boolean(selected[issue.key])}
+                                        onToggle=${canBulkLink ? toggleSelected : null}
+                                        onLink=${confirmLink}
+                                        submitting=${submitting}
+                                      />
+                                    `
+                                  )
                                 : html`<div className="help-text">
                                     ${group.issues.length
                                       ? "Every story here is hidden by the status filter."
                                       : "No child stories in Jira."}
                                   </div>`}
-                          </div>
+                          <//>
                         `;
                       })}
+                      <${JiraPager}
+                        index=${epicPaged.index}
+                        from=${epicPaged.from}
+                        count=${epicPaged.items.length}
+                        total=${epicEntries.length}
+                        hasNext=${epicPaged.hasNext}
+                        onPrev=${() => setEpicPage(epicPaged.index - 1)}
+                        onNext=${() => setEpicPage(epicPaged.index + 1)}
+                      />
                       ${epicGroups && !epicGroups.length
                         ? html`<div className="empty-state">No epics linked to this project yet.</div>`
                         : null}
@@ -706,18 +1154,73 @@ function JiraPickerModal({
                   <button className="button-secondary" type="submit" disabled=${labelSearching}>
                     ${labelSearching ? "Searching…" : "Find stories"}
                   </button>
-                  ${labelToLink.length
-                    ? html`
-                        <button
-                          className="button-primary"
-                          type="button"
-                          disabled=${submitting}
-                          onClick=${() => onLinkMany(labelToLink.map((issue) => issue.key), labelProgress)}
-                        >
-                          Link ${labelToLink.length} ${labelToLink.length === 1 ? "story" : "stories"}
-                        </button>
-                      `
+                  ${typeof onSetLabel === "function" && label.trim()
+                    ? html`<button
+                        className="button-secondary"
+                        type="button"
+                        onClick=${setAsDeliverableLabel}
+                      >Set as deliverable label</button>`
                     : null}
+                </div>
+                ${labelSetNote ? html`<div className="field-wide help-text">${labelSetNote}</div>` : null}
+                <div className="field-wide">
+                  <label>Quarter</label>
+                  <div className="jira-chip-picker">
+                    <button
+                      type="button"
+                      className=${`jira-query-chip ${quarterPick.mode === "all" ? "selected" : ""}`}
+                      aria-pressed=${quarterPick.mode === "all"}
+                      onClick=${() => applyRange({ ...quarterPick, mode: "all", quarter: 0 }, { from: "", to: "" })}
+                    >All</button>
+                    <select
+                      aria-label="Year"
+                      value=${quarterPick.year}
+                      onChange=${(event) => pickYear(Number(event.target.value))}
+                    >
+                      ${[-1, 0, 1, 2].map((offset) => {
+                        const year = new Date().getFullYear() + offset;
+                        return html`<option key=${year} value=${year}>${year}</option>`;
+                      })}
+                    </select>
+                    ${[1, 2, 3, 4].map(
+                      (quarter) => html`
+                        <button
+                          key=${quarter}
+                          type="button"
+                          className=${`jira-query-chip ${
+                            quarterPick.mode === "quarter" && quarterPick.quarter === quarter ? "selected" : ""
+                          }`}
+                          aria-pressed=${quarterPick.mode === "quarter" && quarterPick.quarter === quarter}
+                          onClick=${() => pickQuarter(quarter)}
+                        >Q${quarter}</button>
+                      `
+                    )}
+                    <button
+                      type="button"
+                      className=${`jira-query-chip ${quarterPick.mode === "custom" ? "selected" : ""}`}
+                      aria-pressed=${quarterPick.mode === "custom"}
+                      onClick=${() => setQuarterPick({ ...quarterPick, mode: "custom", quarter: 0 })}
+                    >Custom range</button>
+                  </div>
+                  ${quarterPick.mode === "custom"
+                    ? html`<div className="jira-chip-picker">
+                        <input
+                          type="date"
+                          aria-label="From"
+                          value=${range.from}
+                          onChange=${(event) => applyRange(quarterPick, { ...range, from: event.target.value })}
+                        />
+                        <input
+                          type="date"
+                          aria-label="To"
+                          value=${range.to}
+                          onChange=${(event) => applyRange(quarterPick, { ...range, to: event.target.value })}
+                        />
+                      </div>`
+                    : null}
+                  <span className="help-text">
+                    Stories are placed by their epic's dates, else their own due date. Saved with the label.
+                  </span>
                 </div>
               </form>
               ${statusFilter && labelIssues.length
@@ -730,10 +1233,20 @@ function JiraPickerModal({
                       ${" "}${labelResult.project_key} labelled ${labelResult.label}
                       ${labelHidden ? html`<span> · ${labelHidden} hidden by the status filter</span>` : null}
                       ${labelResult.truncated
-                        ? html`<span> · showing the first 100 matches</span>`
+                        ? html`<span> · showing the first 500 matches</span>`
                         : null}
                       ${labelVisible.length && !labelToLink.length
                         ? html`<span> · all already linked</span>`
+                        : null}
+                      ${labelUndatedCount
+                        ? html`<label className="jira-undated-toggle">
+                            <input
+                              type="checkbox"
+                              checked=${hideUndated}
+                              onChange=${(event) => setHideUndated(event.target.checked)}
+                            />
+                            Hide ${labelUndatedCount} undated
+                          </label>`
                         : null}
                       ${labelProgress === null
                         ? null
@@ -741,29 +1254,50 @@ function JiraPickerModal({
                             ${" "}· ${labelInProgress} in progress → seeds ${labelProgress}% progress
                           </span>`}
                     </div>
-                    <div className="jira-results">
-                      ${labelVisible.map((issue) => {
-                        const linked = alreadyLinked.has(issue.key);
-                        return html`
-                          <div className="jira-result-row" key=${issue.key}>
-                            <div className="jira-result-main">
-                              <a
-                                className="jira-result-key"
-                                href=${issue.url}
-                                target="_blank"
-                                rel="noreferrer"
-                              >${issue.key}</a>
-                              <span className=${jiraStatusClass(issue.status_category)}>
-                                ${issue.status}
-                              </span>
-                              <span className="jira-result-type">${issue.issue_type}</span>
-                              ${linked ? html`<span className="tiny-pill">Linked</span>` : null}
-                            </div>
-                            <div className="jira-result-summary">${issue.summary}</div>
-                          </div>
-                        `;
-                      })}
+                    <div className="jira-selection-bar">
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        disabled=${!labelNew.length}
+                        onClick=${() =>
+                          setLabelSelected(Object.fromEntries(labelNew.map((issue) => [issue.key, true])))}
+                      >Select all new (${labelNew.length})</button>
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        disabled=${!labelSelectedKeys.length}
+                        onClick=${() => setLabelSelected({})}
+                      >Clear</button>
+                      <span className="help-text">${labelSelectedKeys.length} selected</span>
+                      <button
+                        type="button"
+                        className="button-primary"
+                        disabled=${submitting || !labelSelectedKeys.length}
+                        onClick=${() => onLinkMany(labelSelectedKeys, labelProgress)}
+                      >Link selected (${labelSelectedKeys.length})</button>
                     </div>
+                    <div className="jira-results">
+                      ${labelPaged.items.map(
+                        (issue) => html`
+                          <${JiraLabelRow}
+                            key=${issue.key}
+                            issue=${issue}
+                            linkedHere=${alreadyLinked.has(issue.key)}
+                            selected=${Boolean(labelSelected[issue.key])}
+                            onToggle=${toggleLabelIssue}
+                          />
+                        `
+                      )}
+                    </div>
+                    <${JiraPager}
+                      index=${labelPaged.index}
+                      from=${labelPaged.from}
+                      count=${labelPaged.items.length}
+                      total=${labelVisible.length}
+                      hasNext=${labelPaged.hasNext}
+                      onPrev=${() => setLabelPage(labelPaged.index - 1)}
+                      onNext=${() => setLabelPage(labelPaged.index + 1)}
+                    />
                   `
                 : html`<div className="empty-state">
                     ${labelResult
@@ -775,6 +1309,38 @@ function JiraPickerModal({
           ? html`
               <form onSubmit=${runSearch} className="jira-search-form">
                 <div className="field-wide">
+                  <label>Quick filters</label>
+                  <div className="jira-chip-picker">
+                    ${lockedType
+                      ? html`<button
+                          type="button"
+                          className="jira-query-chip selected"
+                          aria-pressed=${true}
+                          disabled
+                          title=${`Only ${lockedType}s can be linked here`}
+                        >✓ issueType = ${lockedType}</button>`
+                      : null}
+                    ${visibleChips.map((chip) => {
+                      const on = chips.includes(chip.id);
+                      return html`
+                        <button
+                          key=${chip.id}
+                          type="button"
+                          className=${`jira-query-chip ${on ? "selected" : ""}`}
+                          aria-pressed=${on}
+                          onClick=${() => toggleChip(chip.id)}
+                        >${on ? "✓ " : ""}${chip.label}</button>
+                      `;
+                    })}
+                  </div>
+                  <span className="help-text">
+                    Selected filters are ANDed with the keyword or JQL below.
+                    ${buildJiraQuery(chips, jql, keyword, lockedType)
+                      ? html`Running: <code>${buildJiraQuery(chips, jql, keyword, lockedType)}</code>`
+                      : null}
+                  </span>
+                </div>
+                <div className="field-wide">
                   <label htmlFor="jira-keyword">Keyword</label>
                   <input
                     id="jira-keyword"
@@ -784,10 +1350,10 @@ function JiraPickerModal({
                   />
                 </div>
                 <div className="field-wide">
-                  <label htmlFor="jira-jql">JQL (advanced, overrides keyword)</label>
+                  <label htmlFor="jira-jql">JQL (advanced, used instead of keyword)</label>
                   <input
                     id="jira-jql"
-                    placeholder='project = "PROJ" AND issuetype = Epic'
+                    placeholder='labels = "my-feature" ORDER BY created DESC'
                     value=${jql}
                     onInput=${(event) => setJql(event.target.value)}
                   />
@@ -798,39 +1364,54 @@ function JiraPickerModal({
                   </button>
                 </div>
               </form>
+              ${canBulkLink && results.length
+                ? html`<${JiraSelectionBar}
+                    visible=${results}
+                    selected=${selected}
+                    alreadyLinked=${alreadyLinked}
+                    submitting=${submitting}
+                    onSelectPage=${selectPage}
+                    onClear=${() => setSelected({})}
+                    onLink=${linkSelected}
+                  />`
+                : null}
               ${results.length
                 ? html`
+                    <${JiraPager}
+                      index=${pageIndex}
+                      from=${pageIndex * JIRA_PAGE_SIZE}
+                      count=${results.length}
+                      total=${searchTotal}
+                      hasNext=${Boolean(nextToken)}
+                      busy=${searching}
+                      onPrev=${() => goToSearchPage(-1)}
+                      onNext=${() => goToSearchPage(1)}
+                    />
                     <div className="jira-results">
                       ${results.map(
                         (issue) => html`
-                          <div className="jira-result-row" key=${issue.key}>
-                            <div className="jira-result-main">
-                              <a
-                                className="jira-result-key"
-                                href=${issue.url}
-                                target="_blank"
-                                rel="noreferrer"
-                              >${issue.key}</a>
-                              <span className=${jiraStatusClass(issue.status_category)}>
-                                ${issue.status}
-                              </span>
-                              <span className="jira-result-type">${issue.issue_type}</span>
-                            </div>
-                            <div className="jira-result-summary">${issue.summary}</div>
-                            <div className="actions">
-                              <button
-                                className="button-primary"
-                                type="button"
-                                disabled=${submitting}
-                                onClick=${() => confirmLink(issue)}
-                              >
-                                Link
-                              </button>
-                            </div>
-                          </div>
+                          <${JiraResultRow}
+                            key=${issue.key}
+                            issue=${issue}
+                            linked=${alreadyLinked.has(issue.key)}
+                            selected=${Boolean(selected[issue.key])}
+                            onToggle=${canBulkLink ? toggleSelected : null}
+                            onLink=${confirmLink}
+                            submitting=${submitting}
+                          />
                         `
                       )}
                     </div>
+                    <${JiraPager}
+                      index=${pageIndex}
+                      from=${pageIndex * JIRA_PAGE_SIZE}
+                      count=${results.length}
+                      total=${searchTotal}
+                      hasNext=${Boolean(nextToken)}
+                      busy=${searching}
+                      onPrev=${() => goToSearchPage(-1)}
+                      onNext=${() => goToSearchPage(1)}
+                    />
                   `
                 : html`<div className="empty-state">
                     ${searched
@@ -888,11 +1469,8 @@ function JiraPickerModal({
                 : null}
             `}
         ${error ? html`<div className="jira-modal-error">${error}</div>` : null}
-      </div>
-    </div>
-  `,
-    document.body
-  );
+    <//>
+  `;
 }
 
 function JiraEpicChildren({ epicKey, statusFilter }) {
@@ -977,6 +1555,8 @@ function JiraProjectPanel({
   statusFilter,
   onEpicsLoaded,
   onTeamsChanged,
+  onCheckLabels,
+  checkingLabels,
 }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -1038,6 +1618,8 @@ function JiraProjectPanel({
     } finally {
       setLoading(false);
     }
+    // Also re-check every deliverable's linked label so new stories surface.
+    if (typeof onCheckLabels === "function") await onCheckLabels();
   };
 
   const linkEpic = async (payload) => {
@@ -1174,11 +1756,17 @@ function JiraProjectPanel({
             aria-expanded=${addOpen}
             onClick=${() => setAddOpen(!addOpen)}
           >${addOpen ? "Cancel" : "+ Add team"}</button>
-          <button className="button-secondary" type="button" onClick=${forceSync} disabled=${loading}>
-            ${loading ? "Refreshing…" : "Refresh"}
-          </button>
           <button className="button-primary" type="button" onClick=${() => { setPickerError(""); setShowPicker(true); }}>
             Link epic
+          </button>
+          <button
+            className="button-secondary jira-refresh-btn"
+            type="button"
+            onClick=${forceSync}
+            disabled=${loading || checkingLabels}
+            title="Re-sync linked epics and look for new stories under each deliverable's label. Nothing is linked automatically."
+          >
+            ${loading || checkingLabels ? "Refreshing…" : "Refresh data"}
           </button>
         </div>
       </div>
@@ -1217,8 +1805,6 @@ function JiraProjectPanel({
       ${trouble ? html`<div className="jira-modal-error">${trouble}</div>` : null}
 
       ${data && data.stale ? html`<div className="help-text">Showing cached data — refresh failed.</div>` : null}
-
-      ${statusFilter ? html`<${JiraStatusFilter} filter=${statusFilter} />` : null}
 
       ${groups.map(
         (group) => html`
@@ -1282,7 +1868,7 @@ function JiraProjectPanel({
                   </div>
                 `}
             ${group.team && teamError.id === group.team.id
-              ? html`<div className="team-drawer-row-error">${teamError.message}</div>`
+              ? html`<div className="side-drawer-row-error">${teamError.message}</div>`
               : null}
             ${group.links.length
               ? group.links.map(
@@ -1299,7 +1885,7 @@ function JiraProjectPanel({
                           : null}
                       </div>
                       <div className="jira-link-summary">${link.issue.summary}</div>
-                      <${JiraEpicChildren} epicKey=${link.issue.key} statusFilter=${statusFilter} />
+                      <${JiraEpicChildren} epicKey=${link.issue.key} />
                       <div className="actions">
                         <button className="button-secondary" type="button" onClick=${() => unlink(link)}>
                           Unlink
@@ -1317,6 +1903,8 @@ function JiraProjectPanel({
         ? html`
             <${JiraPickerModal}
               title="Link Jira epic to project"
+              initialChips=${["project:SNA"]}
+              lockedType="Epic"
               teams=${teams}
               onClose=${() => setShowPicker(false)}
               onLink=${linkEpic}
@@ -1357,6 +1945,31 @@ function groupStoriesByTeam(links, teams, epicTeams) {
   return groups;
 }
 
+// Bucket linked stories by parent epic, in first-seen order, stories with no
+// epic last. Epics themselves never count as linked work (older links may hold
+// some), so they are dropped here.
+function groupStoriesByEpic(links) {
+  const buckets = new Map();
+  const noEpic = [];
+  for (const link of links || []) {
+    if (isEpicIssue(link.issue)) continue;
+    const epicKey = link.issue.parent_key;
+    if (!epicKey) {
+      noEpic.push(link);
+      continue;
+    }
+    if (!buckets.has(epicKey)) {
+      buckets.set(epicKey, { epicKey, summary: link.issue.parent_summary || "", links: [] });
+    }
+    const bucket = buckets.get(epicKey);
+    if (!bucket.summary && link.issue.parent_summary) bucket.summary = link.issue.parent_summary;
+    bucket.links.push(link);
+  }
+  const groups = Array.from(buckets.values());
+  if (noEpic.length) groups.push({ epicKey: null, summary: "", links: noEpic });
+  return groups;
+}
+
 // Nothing is mapped to a team, so headings would add noise instead of grouping.
 function isFlatGrouping(groups) {
   return groups.length <= 1 && (!groups.length || groups[0].team === null);
@@ -1376,10 +1989,16 @@ function JiraWorkItemLinks({
   teams,
   epicTeams,
   compact,
+  projectId,
+  labelContext,
+  onSetLabel,
+  autoOpen,
 }) {
   const [links, setLinks] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [showPicker, setShowPicker] = useState(false);
+  // `autoOpen` ({preselectKeys}) comes from a deliverable's "N new" badge: land
+  // straight in the label picker with the new stories ticked.
+  const [showPicker, setShowPicker] = useState(Boolean(autoOpen));
   const [submitting, setSubmitting] = useState(false);
   const [pickerError, setPickerError] = useState("");
   const noun = scopeNoun(scope);
@@ -1404,6 +2023,11 @@ function JiraWorkItemLinks({
   }, [scope, itemId]);
 
   const notifyLinked = () => {
+    // Deliverable progress is derived from its linked stories on the server, so
+    // tell the progress readout and the roster/chart to re-read it.
+    if (scope === "deliverables") {
+      window.dispatchEvent(new CustomEvent("work-item-links-changed", { detail: { itemId } }));
+    }
     if (typeof onLinked === "function") onLinked();
   };
 
@@ -1439,13 +2063,27 @@ function JiraWorkItemLinks({
       });
       setShowPicker(false);
       const parts = [`Linked ${result.linked.length} story(s) to ${noun}.`];
+      for (const [epic, stories] of Object.entries(result.expanded || {})) {
+        parts.push(`${epic}: ${stories.length} stor${stories.length === 1 ? "y" : "ies"} from the epic.`);
+      }
+      if ((result.empty_epics || []).length) {
+        parts.push(`No stories under ${result.empty_epics.join(", ")}.`);
+      }
       if (result.skipped.length) parts.push(`${result.skipped.length} already linked.`);
       if (result.not_found.length) parts.push(`Not found: ${result.not_found.join(", ")}.`);
-      if (progress !== null && progress !== undefined && typeof onProgressSuggested === "function") {
+      if (
+        scope !== "deliverables" &&
+        progress !== null &&
+        progress !== undefined &&
+        typeof onProgressSuggested === "function"
+      ) {
         onProgressSuggested(progress);
         parts.push(`Progress prefilled at ${progress}% — save to apply.`);
       }
-      onMessage(parts.join(" "), result.not_found.length ? "error" : "success");
+      onMessage(
+        parts.join(" "),
+        result.not_found.length || (result.empty_epics || []).length ? "error" : "success"
+      );
       await load();
       notifyLinked();
     } catch (err) {
@@ -1471,32 +2109,45 @@ function JiraWorkItemLinks({
 
   const groups = groupStoriesByTeam(links, teams, epicTeams);
   const flat = isFlatGrouping(groups);
-  const chipRow = (group) => html`
-    <div className="jira-chip-row">
-      ${group.links.map(
-        (link) => html`
-          <div className="jira-chip" key=${link.id}>
-            <a href=${link.issue.url} target="_blank" rel="noreferrer">${link.issue.key}</a>
-            <span className=${jiraStatusClass(link.issue.status_category)}>${link.issue.status}</span>
-            <span className="jira-chip-summary">${link.issue.summary}</span>
-            <button
-              type="button"
-              className="jira-chip-remove"
-              onClick=${() => unlink(link)}
-              aria-label=${`Unlink ${link.issue.key}`}
-            >×</button>
-          </div>
-        `
-      )}
+  const storyChip = (link) => html`
+    <div className="jira-chip" key=${link.id}>
+      <a href=${link.issue.url} target="_blank" rel="noreferrer">${link.issue.key}</a>
+      <span className=${jiraStatusClass(link.issue.status_category)}>${link.issue.status}</span>
+      <span className="jira-chip-summary">${link.issue.summary}</span>
+      <button
+        type="button"
+        className="jira-chip-remove"
+        onClick=${() => unlink(link)}
+        aria-label=${`Unlink ${link.issue.key}`}
+      >×</button>
     </div>
   `;
+  // Stories are shown under the epic they belong to.
+  const chipRow = (group) =>
+    groupStoriesByEpic(group.links).map(
+      (epicGroup) => html`
+        <${EpicGroup}
+          key=${epicGroup.epicKey || "no-epic"}
+          className="jira-epic-subgroup"
+          headingClassName="jira-epic-subheading"
+          heading=${html`
+            ${epicGroup.epicKey
+              ? html`<strong>${epicGroup.epicKey}</strong>${epicGroup.summary ? html`<span>· ${epicGroup.summary}</span>` : null}`
+              : html`<strong>No epic</strong>`}
+            <span className="tiny-pill">${epicGroup.links.length}</span>
+          `}
+        >
+          <div className="jira-chip-row">${epicGroup.links.map(storyChip)}</div>
+        <//>
+      `
+    );
 
   return html`
     <div className=${`jira-task-links ${compact ? "compact" : ""}`}>
       <div className="jira-task-header">
         <strong>Jira stories</strong>
         <button className="button-secondary" type="button" onClick=${() => { setPickerError(""); setShowPicker(true); }}>
-          Link story
+          Find & Link Jira stories
         </button>
       </div>
       ${loading && !links.length
@@ -1538,6 +2189,11 @@ function JiraWorkItemLinks({
               epicKeys=${epicKeys}
               statusFilter=${statusFilter}
               linkedKeys=${links.map((link) => link.issue.key)}
+              projectId=${scope === "deliverables" ? projectId : null}
+              initialLabel=${scope === "deliverables" ? labelContext : null}
+              initialMode=${autoOpen || (labelContext && labelContext.label) ? "label" : null}
+              preselectKeys=${autoOpen ? autoOpen.preselectKeys : null}
+              onSetLabel=${scope === "deliverables" ? onSetLabel : null}
             />
           `
         : null}
@@ -1559,6 +2215,10 @@ function deliverableToForm(deliverable) {
     dependency_ids: deliverable.dependency_ids.map(String),
     contributor_team_ids: (deliverable.contributor_team_ids || []).map(String),
     jira_keys: [],
+    jira_label: deliverable.jira_label || "",
+    jira_label_project_key: deliverable.jira_label_project_key || "",
+    jira_label_from: deliverable.jira_label_from || "",
+    jira_label_to: deliverable.jira_label_to || "",
   };
 }
 
@@ -1575,9 +2235,13 @@ function deliverablePayload(form, { includeJiraKeys = false } = {}) {
     current_start: form.current_start || null,
     current_end: form.current_end || null,
     status: form.status,
-    progress: Number(form.progress),
     dependency_ids: (form.dependency_ids || []).map(Number),
     contributor_team_ids: (form.contributor_team_ids || []).map(Number),
+    // Empty strings are "no label yet"; the API reads null as an explicit clear.
+    jira_label: (form.jira_label || "").trim() || null,
+    jira_label_project_key: (form.jira_label_project_key || "").trim() || null,
+    jira_label_from: form.jira_label_from || null,
+    jira_label_to: form.jira_label_to || null,
     ...(includeJiraKeys ? { jira_keys: form.jira_keys || [] } : {}),
   };
 }
@@ -1605,7 +2269,6 @@ function milestonePayload(form) {
     target_date: form.target_date,
     actual_date: form.actual_date || null,
     status: form.status,
-    progress: Number(form.progress),
   };
 }
 
@@ -1613,7 +2276,7 @@ function LoadingShell({ copy }) {
   return html`
     <div className="loading-shell" role="status" aria-live="polite" aria-label="Loading">
       <div className="loading-card">
-        <div className="eyebrow">Booting timeline workspace</div>
+        <div className="eyebrow">Booting timeline dashboard</div>
         <h1 className="hero-title">${copy}</h1>
         <div className="skeleton-lines" aria-hidden="true">
           <div className="skeleton-line"></div>
@@ -1717,10 +2380,11 @@ function RichText({ text }) {
 const DESCRIPTION_HINT =
   "Line breaks are kept. Paste a URL to link it, or write [label](https://…) for a named link.";
 
-function ProjectCard({ project, onOpenProject }) {
+function ProjectCard({ project, onOpenProject, onConvert }) {
+  const inactive = project.status === "inactive";
   return html`
     <article
-      className=${`project-card ${project.is_example ? "example" : ""}`}
+      className=${`project-card ${project.is_example ? "example" : ""} ${inactive ? "inactive" : ""}`}
       style=${{ "--project-color": project.color }}
     >
       <div className="project-card-header">
@@ -1729,143 +2393,394 @@ function ProjectCard({ project, onOpenProject }) {
         ${project.is_example
           ? html`<span className="tiny-pill project-example-pill">Example</span>`
           : null}
+        ${inactive ? html`<span className="tiny-pill project-inactive-pill">Inactive</span>` : null}
       </div>
-      <p className="panel-copy">${project.description || "No description yet."}</p>
+      <p className="panel-copy project-card-copy">${project.description || "No description yet."}</p>
       <div className="project-stats">
+        <span className="tiny-pill">
+          ${project.total_releases} ${project.total_releases === 1 ? "release" : "releases"}
+        </span>
         <span className="tiny-pill">${project.total_deliverables} deliverables</span>
-        <span className="tiny-pill">${project.total_teams} teams</span>
         <span className="tiny-pill">${project.at_risk_deliverables} at risk</span>
       </div>
+      ${project.next_release_date
+        ? html`<p className="help-text project-card-release">
+            Next release · ${formatReleaseDate(project.next_release_date)}
+          </p>`
+        : null}
       <div className="actions">
         <button className="button-primary" type="button" onClick=${() => onOpenProject(project.id)}>
-          Open workspace
+          Open project
         </button>
+        ${project.is_example
+          ? html`<button className="button-secondary" type="button" onClick=${() => onConvert(project)}>
+              Make active
+            </button>`
+          : null}
       </div>
     </article>
   `;
 }
 
-function LandingView({ projects, onOpenProject, projectForm, setProjectForm, onCreateProject, submitting }) {
-  // Real project work first; example workspaces are reference material and sit below.
-  const realProjects = projects.filter((project) => !project.is_example);
-  const exampleProjects = projects.filter((project) => project.is_example);
+function ProjectSection({ title, category, onShowCategory, copy, projects, total, emptyText, onOpenProject, onConvert, className }) {
+  const count = total ?? projects.length;
+  return html`
+    <section className=${`project-section ${className || ""}`}>
+      <div className="project-section-heading">
+        ${category && onShowCategory
+          ? html`<button
+              type="button"
+              className="section-heading-link"
+              aria-label=${`Show ${count} ${category} projects in sidebar`}
+              title="Show in sidebar"
+              onClick=${() => onShowCategory(category)}
+            >
+              <h2>${title}</h2>
+              <span className="tiny-pill">${count}</span>
+            </button>`
+          : html`<h2>${title}</h2><span className="tiny-pill">${count}</span>`}
+      </div>
+      <p className="panel-copy">${copy}</p>
+      ${projects.length
+        ? html`
+            <div className="project-grid">
+              ${projects.map(
+                (project) => html`<${ProjectCard}
+                  key=${project.id}
+                  project=${project}
+                  onOpenProject=${onOpenProject}
+                  onConvert=${onConvert}
+                />`
+              )}
+            </div>
+          `
+        : emptyText
+          ? html`<div className="empty-state">${emptyText}</div>`
+          : null}
+    </section>
+  `;
+}
+
+// Inactive wins over everything: a finished project is out of the way whether or
+// not it started life as an example. Real project work first; examples below.
+// Shared by the dashboard and the sidebar so both group workspaces identically.
+function groupProjects(projects) {
+  const inactiveProjects = projects.filter((project) => project.status === "inactive");
+  const liveProjects = projects.filter((project) => project.status !== "inactive");
+  return {
+    activeProjects: liveProjects.filter((project) => !project.is_example),
+    exampleProjects: liveProjects.filter((project) => project.is_example),
+    inactiveProjects,
+  };
+}
+
+const DASHBOARD_PROJECTS_PER_GROUP = 3;
+
+// The few projects whose next release is coming up soonest (today or later).
+// Projects with no upcoming release date (e.g. a just-converted example) follow
+// the dated ones, newest first, so an active project is never silently hidden.
+function soonestByRelease(projects, limit = DASHBOARD_PROJECTS_PER_GROUP) {
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+    now.getDate()
+  ).padStart(2, "0")}`;
+  const dated = projects
+    .filter((project) => project.next_release_date && project.next_release_date >= today)
+    .sort((a, b) => a.next_release_date.localeCompare(b.next_release_date));
+  const undated = mostRecentlyCreated(
+    projects.filter((project) => !(project.next_release_date && project.next_release_date >= today)),
+    limit
+  );
+  return [...dated, ...undated].slice(0, limit);
+}
+
+// The few most recently created projects. Example projects have no release dates
+// to rank by; `id` breaks ties between rows that share a created_at (migrated ones).
+function mostRecentlyCreated(projects, limit = DASHBOARD_PROJECTS_PER_GROUP) {
+  const stamp = (project) => (project.created_at ? Date.parse(project.created_at) || 0 : 0);
+  return [...projects].sort((a, b) => stamp(b) - stamp(a) || b.id - a.id).slice(0, limit);
+}
+
+function alphabetical(projects, limit = DASHBOARD_PROJECTS_PER_GROUP) {
+  return [...projects].sort((a, b) => a.name.localeCompare(b.name)).slice(0, limit);
+}
+
+function DashboardView({ projects, onOpenProject, onNewProject, onConvert, onShowCategory }) {
+  const grouped = groupProjects(projects);
+  const activeProjects = soonestByRelease(grouped.activeProjects);
+  const exampleProjects = mostRecentlyCreated(grouped.exampleProjects);
+  const inactiveProjects = alphabetical(grouped.inactiveProjects);
 
   return html`
     <div className="app-shell">
-      <section className="landing-hero hero-card">
-        <div className="eyebrow">PM Tool v1</div>
-        <h1 className="hero-title">PPM Dashboard</h1>
-        <p className="hero-copy">
-          Select an onboarded project to review timeline risk, dependencies, and delivery status.
-        </p>
-      </section>
-
-      <section className="project-section">
-        <div className="project-section-heading">
-          <h2>Active project workspaces</h2>
-          <span className="tiny-pill">${realProjects.length}</span>
+      <section className="landing-hero hero-card landing-hero-row">
+        <div>
+          <div className="eyebrow">PM TOOL V2</div>
+          <h1 className="hero-title">PPM Dashboard</h1>
+          <p className="hero-copy">
+            Select an onboarded project to review timeline risk, dependencies, and delivery status.
+          </p>
         </div>
-        <p className="panel-copy">Workspaces tracking real delivery work.</p>
-        ${realProjects.length
-          ? html`
-              <div className="project-grid">
-                ${realProjects.map(
-                  (project) => html`<${ProjectCard}
-                    key=${project.id}
-                    project=${project}
-                    onOpenProject=${onOpenProject}
-                  />`
-                )}
-              </div>
-            `
-          : html`<div className="empty-state">
-              No real workspaces yet — onboard one below.
-            </div>`}
+        <button className="button-primary" type="button" onClick=${onNewProject}>
+          + New Project
+        </button>
       </section>
 
-      ${exampleProjects.length
-        ? html`
-            <section className="project-section examples">
-              <div className="project-section-heading">
-                <h2>Example workspaces</h2>
-                <span className="tiny-pill">${exampleProjects.length}</span>
-              </div>
-              <p className="panel-copy">
-                Reference layouts for guidance — safe to experiment in.
-              </p>
-              <div className="project-grid">
-                ${exampleProjects.map(
-                  (project) => html`<${ProjectCard}
-                    key=${project.id}
-                    project=${project}
-                    onOpenProject=${onOpenProject}
-                  />`
-                )}
-              </div>
-            </section>
-          `
+      <${ProjectSection}
+        title="Active projects"
+        category="Active"
+        onShowCategory=${onShowCategory}
+        copy=${`Projects tracking real delivery work — showing ${DASHBOARD_PROJECTS_PER_GROUP} projects with the closest upcoming releases then the most recently created projects.`}
+        total=${grouped.activeProjects.length}
+        projects=${activeProjects}
+        emptyText="No active projects yet — use “+ New Project” to create one."
+        onOpenProject=${onOpenProject}
+        onConvert=${onConvert}
+      />
+
+      ${grouped.inactiveProjects.length
+        ? html`<${ProjectSection}
+            title="Inactive projects"
+            category="Inactive"
+            onShowCategory=${onShowCategory}
+            total=${grouped.inactiveProjects.length}
+            copy=${`Projects no longer under way. Showing the first ${DASHBOARD_PROJECTS_PER_GROUP} alphabetically. Set a project back to active in its project settings.`}
+            projects=${inactiveProjects}
+            onOpenProject=${onOpenProject}
+            onConvert=${onConvert}
+          />`
         : null}
 
-      <section className="panel">
-        <h2>Onboard new project</h2>
-        <p className="panel-copy">Create a new project card and workspace in the PM tool.</p>
-        <form onSubmit=${onCreateProject}>
-          <div className="form-grid">
-            <div className="field-wide">
-              <label htmlFor="project-name">Project name</label>
-              <input id="project-name" value=${projectForm.name} onInput=${(event) => setProjectForm({ ...projectForm, name: event.target.value })} required />
-            </div>
-            <div className="field-wide">
-              <label htmlFor="project-description">Description</label>
-              <textarea id="project-description" rows="6" value=${projectForm.description} onInput=${(event) => setProjectForm({ ...projectForm, description: event.target.value })}></textarea>
-              <span className="help-text">${DESCRIPTION_HINT}</span>
-            </div>
-            <div className="field-wide">
-              <label htmlFor="project-release-date">Release date</label>
-              <div className="release-row-inputs">
-                <input
-                  id="project-color"
-                  className="color-swatch"
-                  type="color"
-                  aria-label="Accent color"
-                  title="Accent color"
-                  value=${projectForm.color}
-                  onInput=${(event) => setProjectForm({ ...projectForm, color: event.target.value })}
-                />
-                <input
-                  id="project-release-date"
-                  type="date"
-                  value=${projectForm.release_date}
-                  onInput=${(event) => setProjectForm({ ...projectForm, release_date: event.target.value })}
-                />
-              </div>
-              <span className="help-text">
-                The square sets the workspace accent color. The date is optional — it is when the
-                software becomes available to customers, and is drawn as a marker on the Timeline
-                Overview.
-              </span>
-            </div>
-            <div className="field-wide">
-              <label className="checkbox-field" htmlFor="project-is-example">
-                <input
-                  id="project-is-example"
-                  type="checkbox"
-                  checked=${Boolean(projectForm.is_example)}
-                  onChange=${(event) => setProjectForm({ ...projectForm, is_example: event.target.checked })}
-                />
-                This is an example workspace
-              </label>
-              <span className="help-text">
-                Example workspaces are listed separately from real project work.
-              </span>
-            </div>
-          </div>
-          <div className="actions">
-              <button className="button-primary" type="submit" disabled=${submitting} aria-busy=${submitting}>Create project</button>
-          </div>
-        </form>
-      </section>
+      ${grouped.exampleProjects.length
+        ? html`<${ProjectSection}
+            className="examples"
+            title="Example projects"
+            category="Example"
+            onShowCategory=${onShowCategory}
+            total=${grouped.exampleProjects.length}
+            copy=${`Reference layouts for guidance — safe to experiment in. Showing the ${DASHBOARD_PROJECTS_PER_GROUP} most recently created. Use “Make active” to start real work in one.`}
+            projects=${exampleProjects}
+            onOpenProject=${onOpenProject}
+            onConvert=${onConvert}
+          />`
+        : null}
+
     </div>
+  `;
+}
+
+const PROJECT_TYPE_OPTIONS = [
+  { value: "active", label: "Active project" },
+  { value: "example", label: "Example project" },
+];
+const PROJECT_STATUS_OPTIONS = [
+  { value: "active", label: "Active" },
+  { value: "inactive", label: "Inactive" },
+];
+
+// Creating a project is a side panel, not a form parked on the page. The type
+// choice is explicit: example projects are demo material, listed apart.
+function NewProjectDrawer({ onClose, onCreate, submitting }) {
+  const [form, setForm] = useState(DEFAULT_PROJECT);
+
+  const submit = async (event) => {
+    event.preventDefault();
+    if (!form.name.trim()) return;
+    await onCreate({
+      name: form.name.trim(),
+      description: form.description,
+      color: form.color,
+      is_example: form.is_example,
+      release_name: form.release_name.trim() || "Release 1",
+      // An empty date box is "no release date yet", not an invalid date.
+      release_date: form.release_date || null,
+    });
+  };
+
+  return html`
+    <${SideDrawer} title="New project" onClose=${onClose}>
+      <form onSubmit=${submit}>
+        <div className="form-grid">
+          <div className="field-wide">
+            <label>Project type</label>
+            <${SegmentedControl}
+              ariaLabel="Project type"
+              value=${form.is_example ? "example" : "active"}
+              options=${PROJECT_TYPE_OPTIONS}
+              onChange=${(value) => setForm({ ...form, is_example: value === "example" })}
+            />
+            <span className="help-text">
+              Active projects track real delivery work. Example projects are listed separately and can be made active later.
+            </span>
+          </div>
+          <div className="field-wide">
+            <label htmlFor="project-name">Project name</label>
+            <div className="name-row-inputs">
+              <input
+                id="project-color"
+                className="color-swatch"
+                type="color"
+                aria-label="Accent color"
+                title="Accent color"
+                value=${form.color}
+                onInput=${(event) => setForm({ ...form, color: event.target.value })}
+              />
+              <input
+                id="project-name"
+                value=${form.name}
+                onInput=${(event) => setForm({ ...form, name: event.target.value })}
+                required
+                autoFocus
+              />
+            </div>
+            <span className="help-text">The square sets the project accent color.</span>
+          </div>
+          <div className="field-wide">
+            <label htmlFor="project-description">Description</label>
+            <textarea
+              id="project-description"
+              rows="5"
+              value=${form.description}
+              onInput=${(event) => setForm({ ...form, description: event.target.value })}
+            ></textarea>
+            <span className="help-text">${DESCRIPTION_HINT}</span>
+          </div>
+          <div className="field-wide">
+            <label htmlFor="project-release-name">Release Name</label>
+            <input
+              id="project-release-name"
+              value=${form.release_name}
+              onInput=${(event) => setForm({ ...form, release_name: event.target.value })}
+            />
+          </div>
+          <div className="field-wide">
+            <label htmlFor="project-release-date">Release date</label>
+            <input
+              id="project-release-date"
+              type="date"
+              value=${form.release_date}
+              onInput=${(event) => setForm({ ...form, release_date: event.target.value })}
+            />
+            <span className="help-text">
+              Optional — when this release reaches customers. More releases can be added later.
+            </span>
+          </div>
+        </div>
+        <div className="actions">
+          <button
+            className="button-primary"
+            type="submit"
+            disabled=${submitting || !form.name.trim()}
+            aria-busy=${submitting}
+          >Create project</button>
+          <button className="button-secondary" type="button" onClick=${onClose}>Cancel</button>
+        </div>
+      </form>
+    <//>
+  `;
+}
+
+// Promotes an example project to a real one. The sample deliverables are kept
+// unless the user opts to clear them, so the project is not silently emptied.
+function ConvertToActiveSection({ project, summary, onNotify, onDone }) {
+  const [clearSamples, setClearSamples] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const convert = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/api/projects/${project.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ is_example: false, clear_sample_data: clearSamples }),
+      });
+      onNotify(`"${project.name}" is now an active project.`, "success");
+      await onDone();
+    } catch (err) {
+      setError(err.message);
+      setBusy(false);
+    }
+  };
+
+  return html`
+    <div className="convert-section">
+      <strong>Example project</strong>
+      <p className="panel-copy" style=${{ margin: 0 }}>
+        This is sample material. Convert it to an active project to start tracking real delivery work in it.
+      </p>
+      <label className="checkbox-field" htmlFor=${`convert-clear-${project.id}`}>
+        <input
+          id=${`convert-clear-${project.id}`}
+          type="checkbox"
+          checked=${clearSamples}
+          onChange=${(event) => setClearSamples(event.target.checked)}
+        />
+        Also remove the sample deliverables${summary ? ` (${summary.total_deliverables})` : ""}
+      </label>
+      <span className="help-text">Teams are kept either way.</span>
+      <div className="actions">
+        <button className="button-primary" type="button" onClick=${convert} disabled=${busy} aria-busy=${busy}>
+          Convert to active project
+        </button>
+      </div>
+      ${error ? html`<div className="side-drawer-row-error">${error}</div>` : null}
+    </div>
+  `;
+}
+
+function ConvertExampleDrawer({ project, onClose, onNotify, onDone }) {
+  return html`
+    <${SideDrawer} title=${`Make “${project.name}” active`} onClose=${onClose}>
+      <${ConvertToActiveSection}
+        project=${project}
+        summary=${project}
+        onNotify=${onNotify}
+        onDone=${onDone}
+      />
+    <//>
+  `;
+}
+
+// Read-only progress for a deliverable. The server derives it from the share of
+// linked stories that are done (epics never count), so this only displays it.
+function DeliverableProgress({ deliverableId, fallback = 0, htmlId, scope = "deliverables" }) {
+  const [stats, setStats] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const links = await api(`/api/${scope}/${deliverableId}/jira`);
+        if (cancelled) return;
+        const stories = links.filter((link) => !isEpicIssue(link.issue));
+        const done = stories.filter(
+          (link) => ((link.issue.status_category || "").toLowerCase() === "done")
+        ).length;
+        setStats({ total: stories.length, done });
+      } catch (err) {
+        if (!cancelled) setStats(null);
+      }
+    };
+    load();
+    const onChange = (event) => {
+      if (!event.detail || String(event.detail.itemId) === String(deliverableId)) load();
+    };
+    window.addEventListener("work-item-links-changed", onChange);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("work-item-links-changed", onChange);
+    };
+  }, [deliverableId, scope]);
+  const percent = stats
+    ? stats.total ? Math.round((stats.done / stats.total) * 100) : 0
+    : Number(fallback) || 0;
+  return html`
+    <span id=${htmlId} className="progress-readonly">
+      <strong>${percent}%</strong>
+      <span className="muted-text">
+        ${stats ? ` · ${stats.done} of ${stats.total} stories done` : ""} · calculated from linked stories
+      </span>
+    </span>
   `;
 }
 
@@ -1910,7 +2825,83 @@ function RecalcProgressButton({ scope = "deliverables", itemId, onProgress, onMe
   `;
 }
 
+// Every editor and picker in the app is a drawer gliding in from the right; there
+// are no centered pop-ups. Portalled to <body> so a drawer hosted inside a form
+// never makes a nested form, and so its fixed backdrop is not clipped by the
+// caller's layout. A drawer opened from another drawer (the story picker) passes
+// `top` to stack above it.
+const openDrawers = [];
+
+function SideDrawer({ title, subtitle, ariaLabel, wide, top, onClose, children }) {
+  // Esc closes only the top-most drawer: a document-level listener per drawer
+  // would otherwise dismiss the editor out from under a picker opened above it.
+  useEffect(() => {
+    const token = {};
+    openDrawers.push(token);
+    const onKeyDown = (event) => {
+      if (event.key !== "Escape") return;
+      if (openDrawers[openDrawers.length - 1] !== token) return;
+      onClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      openDrawers.splice(openDrawers.indexOf(token), 1);
+    };
+  }, [onClose]);
+
+  return createPortal(
+    html`
+      <div
+        className=${`side-drawer-backdrop ${top ? "top" : ""}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label=${ariaLabel || title}
+        onClick=${onClose}
+      >
+        <div
+          className=${`side-drawer ${wide ? "wide" : ""}`}
+          onClick=${(event) => event.stopPropagation()}
+        >
+          <header className="side-drawer-header">
+            <h2>${title}</h2>
+            <${CloseButton} onClose=${onClose} />
+          </header>
+          ${subtitle ? html`<p className="help-text" style=${{ margin: 0 }}>${subtitle}</p>` : null}
+          ${children}
+        </div>
+      </div>
+    `,
+    document.body
+  );
+}
+
+function SegmentedControl({ value, options, onChange, ariaLabel }) {
+  return html`
+    <div className="segmented" role="radiogroup" aria-label=${ariaLabel}>
+      ${options.map(
+        (option) => html`
+          <button
+            key=${option.value}
+            type="button"
+            role="radio"
+            aria-checked=${value === option.value}
+            className=${`segmented-option ${value === option.value ? "active" : ""}`}
+            onClick=${() => onChange(option.value)}
+          >${option.label}</button>
+        `
+      )}
+    </div>
+  `;
+}
+
+function CloseButton({ onClose }) {
+  return html`<button className="modal-close" type="button" aria-label="Close" onClick=${onClose}>×</button>`;
+}
+
 function DeliverableForm({
+  formId,
+  hideActions,
   teams,
   deliverables,
   form,
@@ -1924,6 +2915,7 @@ function DeliverableForm({
   statusFilter,
   deliverableId,
   onMessage,
+  projectId,
 }) {
   const handleField = (key) => (event) => setForm({ ...form, [key]: event.target.value });
   const fieldId = (name) => `${idPrefix}-${name}`;
@@ -1974,17 +2966,31 @@ function DeliverableForm({
       const key = (raw || "").trim().toUpperCase();
       if (key && !next.includes(key)) next.push(key);
     }
-    const seeded =
-      progress === null || progress === undefined ? {} : { progress };
-    setForm({ ...form, jira_keys: next, ...seeded });
+    setForm({ ...form, jira_keys: next });
     setShowPicker(false);
   };
   const removePendingJira = (key) => {
     setForm({ ...form, jira_keys: pendingKeys.filter((existing) => existing !== key) });
   };
+  const setLabelFromPicker = ({ label, projectKey, from, to }) =>
+    setForm({
+      ...form,
+      jira_label: label,
+      jira_label_project_key: projectKey,
+      jira_label_from: from,
+      jira_label_to: to,
+    });
+  const clearLabel = () =>
+    setForm({
+      ...form,
+      jira_label: "",
+      jira_label_project_key: "",
+      jira_label_from: "",
+      jira_label_to: "",
+    });
 
   return html`
-    <form onSubmit=${onSubmit}>
+    <form id=${formId} onSubmit=${onSubmit}>
       <div className="form-grid">
         <div className="field-wide">
           <label htmlFor=${fieldId("title")}>Title</label>
@@ -2026,17 +3032,16 @@ function DeliverableForm({
           <input id=${fieldId("current-end")} type="date" value=${form.current_end} onInput=${handleField("current_end")} />
         </div>
 
-        <div className="field">
-          <label htmlFor=${fieldId("progress")}>Progress %</label>
-          <input id=${fieldId("progress")} type="number" min="0" max="100" value=${form.progress} onInput=${handleField("progress")} />
-          ${deliverableId
-            ? html`<${RecalcProgressButton}
-                itemId=${deliverableId}
-                onProgress=${(value) => setForm((current) => ({ ...current, progress: value }))}
-                onMessage=${onMessage}
-              />`
-            : null}
-        </div>
+        ${deliverableId
+          ? html`<div className="field">
+              <label htmlFor=${fieldId("progress")}>Progress</label>
+              <${DeliverableProgress}
+                htmlId=${fieldId("progress")}
+                deliverableId=${deliverableId}
+                fallback=${form.progress}
+              />
+            </div>`
+          : null}
 
         <div className="field-wide">
           <label>Contributing teams</label>
@@ -2065,8 +3070,8 @@ function DeliverableForm({
         </div>
 
         <div className="field-wide">
-          <label>Upstream dependencies</label>
-          <div className="contrib-chips" role="group" aria-label="Upstream dependencies">
+          <label>Dependencies</label>
+          <div className="contrib-chips" role="group" aria-label="Dependencies">
             ${deliverables.length
               ? deliverables.map((deliverable) => {
                   const selected = dependencySet.has(String(deliverable.id));
@@ -2103,12 +3108,12 @@ function DeliverableForm({
         ? html`
             <div className="jira-pending">
               <div className="jira-pending-header">
-                <strong>Jira stories to link on create</strong>
+                <strong>Jira stories to link to deliverable</strong>
                 <button
                   className="button-secondary"
                   type="button"
                   onClick=${() => { setPickerError(""); setShowPicker(true); }}
-                >Pick Jira story</button>
+                >Find & Link Jira stories</button>
               </div>
               ${pendingKeys.length
                 ? html`
@@ -2133,14 +3138,39 @@ function DeliverableForm({
           `
         : null}
 
-      <div className="actions">
+      ${form.jira_label
+        ? html`<div className="field-wide jira-label-field">
+        <label>Jira label</label>
+        <div className="jira-chip">
+              <span>${form.jira_label}</span>
+              ${form.jira_label_project_key
+                ? html`<span className="tiny-pill">${form.jira_label_project_key}</span>`
+                : null}
+              ${form.jira_label_from || form.jira_label_to
+                ? html`<span className="tiny-pill">
+                    ${form.jira_label_from || "…"} – ${form.jira_label_to || "…"}
+                  </span>`
+                : null}
+              <button
+                type="button"
+                className="jira-chip-remove"
+                onClick=${clearLabel}
+                aria-label="Clear Jira label"
+              >×</button>
+            </div>
+      </div>`
+        : null}
+
+      ${hideActions
+        ? null
+        : html`<div className="actions">
             <button className="button-primary" type="submit" disabled=${submitting} aria-busy=${submitting}>${submitLabel}</button>
-      </div>
+          </div>`}
 
       ${showPicker
         ? html`
             <${JiraPickerModal}
-              title="Pick a Jira story to link on create"
+              title="Select Jira stories to link to deliverable"
               teams=${null}
               onClose=${() => setShowPicker(false)}
               onLink=${appendPendingJira}
@@ -2151,6 +3181,15 @@ function DeliverableForm({
               epicKeys=${epicKeys}
               statusFilter=${statusFilter}
               linkedKeys=${pendingKeys}
+              projectId=${projectId}
+              initialLabel=${{
+                label: form.jira_label,
+                projectKey: form.jira_label_project_key,
+                from: form.jira_label_from,
+                to: form.jira_label_to,
+              }}
+              initialMode=${form.jira_label ? "label" : null}
+              onSetLabel=${setLabelFromPicker}
             />
           `
         : null}
@@ -2196,8 +3235,7 @@ function MilestoneForm({
       const key = (raw || "").trim().toUpperCase();
       if (key && !next.includes(key)) next.push(key);
     }
-    const seeded = progress === null || progress === undefined ? {} : { progress };
-    setForm({ ...form, jira_keys: next, ...seeded });
+    setForm({ ...form, jira_keys: next });
     setShowPicker(false);
   };
   const removePendingJira = (key) => {
@@ -2218,9 +3256,6 @@ function MilestoneForm({
             <option value="">Select a team</option>
             ${teams.map((team) => html`<option key=${team.id} value=${team.id}>${team.name}</option>`)}
           </select>
-          <span className="help-text">
-            Any team on the project can own a milestone, not just the deliverable's own team.
-          </span>
         </div>
 
         <div className="field">
@@ -2251,30 +3286,21 @@ function MilestoneForm({
             value=${form.actual_date}
             onInput=${handleField("actual_date")}
           />
-          <span className="help-text">
-            Leave empty while it is still open — an actual date after the target counts as a slip.
-          </span>
         </div>
 
-        <div className="field">
-          <label htmlFor=${fieldId("progress")}>Progress %</label>
-          <input
-            id=${fieldId("progress")}
-            type="number"
-            min="0"
-            max="100"
-            value=${form.progress}
-            onInput=${handleField("progress")}
-          />
-          ${milestoneId
-            ? html`<${RecalcProgressButton}
-                scope="milestones"
-                itemId=${milestoneId}
-                onProgress=${(value) => setForm((current) => ({ ...current, progress: value }))}
-                onMessage=${onMessage}
-              />`
-            : null}
-        </div>
+        ${milestoneId
+          ? html`
+              <div className="field">
+                <label htmlFor=${fieldId("progress")}>Progress</label>
+                <${DeliverableProgress}
+                  scope="milestones"
+                  htmlId=${fieldId("progress")}
+                  deliverableId=${milestoneId}
+                  fallback=${form.progress}
+                />
+              </div>
+            `
+          : null}
 
         <div className="field-wide">
           <label htmlFor=${fieldId("description")}>Description</label>
@@ -2292,12 +3318,12 @@ function MilestoneForm({
         ? html`
             <div className="jira-pending">
               <div className="jira-pending-header">
-                <strong>Jira stories to link on create</strong>
+                <strong>Jira stories to link to milestone</strong>
                 <button
                   className="button-secondary"
                   type="button"
                   onClick=${() => { setPickerError(""); setShowPicker(true); }}
-                >Pick Jira story</button>
+                >Find & Link Jira stories</button>
               </div>
               ${pendingKeys.length
                 ? html`
@@ -2333,7 +3359,7 @@ function MilestoneForm({
       ${showPicker
         ? html`
             <${JiraPickerModal}
-              title="Pick a Jira story to link on create"
+              title="Select Jira stories to link to milestone"
               teams=${null}
               onClose=${() => setShowPicker(false)}
               onLink=${appendPendingJira}
@@ -2382,6 +3408,17 @@ function CsvImportForm({ csvFile, setCsvFile, onSubmit, submitting }) {
 // form opens as a modal, so its height no longer grows with the form count. A
 // milestone is created from its parent's row, which is where "a milestone cannot
 // exist without a deliverable" now shows up in the UI.
+// Unsaved-changes guard shared by the editor drawer, beforeunload and hash
+// navigation. The roster sets `dirty` and `discard` while an editor has edits.
+const UNSAVED_MESSAGE = "You have unsaved changes. Discard them?";
+const unsavedGuard = { dirty: false, discard: null };
+
+function draftSnapshot(form) {
+  // Progress is derived server-side, so it never counts as a user edit.
+  const { progress, ...rest } = form || {};
+  return JSON.stringify(rest);
+}
+
 function DeliverableRosterPanel({
   deliverables,
   teams,
@@ -2395,6 +3432,8 @@ function DeliverableRosterPanel({
   csvFile,
   setCsvFile,
   onCsvSubmit,
+  projectId,
+  labelSync,
 }) {
   // Collapsed by default, keyed by deliverable id — same call as the chart's
   // milestone sub-rows: detail, not the first thing to read.
@@ -2409,6 +3448,40 @@ function DeliverableRosterPanel({
 
   const findDeliverable = (id) => deliverables.find((item) => String(item.id) === String(id));
   const closeEditor = () => setEditor(null);
+  // Snapshot of the draft when a deliverable editor opened; any difference is
+  // an unsaved edit.
+  const baselineRef = useRef("");
+  const isDeliverableEditor =
+    editor && (editor.kind === "deliverable-create" || editor.kind === "deliverable-edit");
+  const deliverableDirty =
+    Boolean(isDeliverableEditor) && draftSnapshot(deliverableDraft) !== baselineRef.current;
+  const milestoneBaselineRef = useRef("");
+  const isMilestoneEditor =
+    editor && (editor.kind === "milestone-create" || editor.kind === "milestone-edit");
+  const milestoneDirty =
+    Boolean(isMilestoneEditor) && draftSnapshot(milestoneDraft) !== milestoneBaselineRef.current;
+  const editorDirty = deliverableDirty || milestoneDirty;
+  // Close from the x, backdrop, Esc or Cancel: nothing is saved, and edits need
+  // an explicit OK to throw away.
+  const requestCloseEditor = () => {
+    if (editorDirty && !window.confirm(UNSAVED_MESSAGE)) return;
+    closeEditor();
+  };
+  useEffect(() => {
+    unsavedGuard.dirty = editorDirty;
+    unsavedGuard.discard = editorDirty ? () => setEditor(null) : null;
+    if (!editorDirty) return undefined;
+    const onBeforeUnload = (event) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      unsavedGuard.dirty = false;
+      unsavedGuard.discard = null;
+    };
+  }, [editorDirty]);
   const toggle = (deliverableId) =>
     setExpanded((current) => ({ ...current, [deliverableId]: !current[deliverableId] }));
 
@@ -2417,24 +3490,40 @@ function DeliverableRosterPanel({
       ...DEFAULT_DELIVERABLE,
       team_id: teams[0] ? String(teams[0].id) : "",
     });
+    baselineRef.current = draftSnapshot({
+      ...DEFAULT_DELIVERABLE,
+      team_id: teams[0] ? String(teams[0].id) : "",
+    });
     setEditor({ kind: "deliverable-create" });
   };
 
-  const openDeliverableEdit = (deliverable) => {
+  // `newKeys` comes from the "N new" badge: the editor opens straight into the
+  // label picker with those stories ticked. Nothing is linked until the user
+  // clicks "Link selected".
+  const openDeliverableEdit = (deliverable, newKeys) => {
     setDeliverableDraft(deliverableToForm(deliverable));
-    setEditor({ kind: "deliverable-edit", id: deliverable.id });
+    baselineRef.current = draftSnapshot(deliverableToForm(deliverable));
+    setEditor({
+      kind: "deliverable-edit",
+      id: deliverable.id,
+      ...(newKeys ? { autoOpen: { preselectKeys: newKeys } } : {}),
+    });
+    if (labelSync) labelSync.run({ deliverableId: deliverable.id, force: true });
   };
 
   // The new milestone inherits its parent's team as a starting point; any team on
   // the project can own it.
   const openMilestoneCreate = (deliverable) => {
-    setMilestoneDraft({ ...DEFAULT_MILESTONE, team_id: String(deliverable.team_id) });
+    const initial = { ...DEFAULT_MILESTONE, team_id: String(deliverable.team_id) };
+    setMilestoneDraft(initial);
+    milestoneBaselineRef.current = draftSnapshot(initial);
     setEditor({ kind: "milestone-create", deliverableId: deliverable.id });
     setExpanded((current) => ({ ...current, [deliverable.id]: true }));
   };
 
   const openMilestoneEdit = (deliverable, milestone) => {
     setMilestoneDraft(milestoneToForm(milestone));
+    milestoneBaselineRef.current = draftSnapshot(milestoneToForm(milestone));
     setEditor({ kind: "milestone-edit", id: milestone.id, deliverableId: deliverable.id });
   };
 
@@ -2466,7 +3555,10 @@ function DeliverableRosterPanel({
     const ok = await deliverableActions.create(
       deliverablePayload(deliverableDraft, { includeJiraKeys: true })
     );
-    if (ok) closeEditor();
+    if (ok) {
+      closeEditor();
+      if (labelSync) labelSync.run();
+    }
   };
 
   const submitDeliverableEdit = async (event) => {
@@ -2475,7 +3567,11 @@ function DeliverableRosterPanel({
       Number(editor.id),
       deliverablePayload(deliverableDraft)
     );
-    if (ok) closeEditor();
+    if (ok) {
+      // A label saved or changed is checked straight away.
+      if (labelSync) labelSync.run({ deliverableId: Number(editor.id), force: true });
+      closeEditor();
+    }
   };
 
   const submitMilestoneCreate = async (event) => {
@@ -2547,6 +3643,20 @@ function DeliverableRosterPanel({
               </span>
               <span className="tiny-pill">${humanizeStatus(deliverable.status)}</span>
               <span className="tiny-pill">${deliverable.progress}%</span>
+              ${deliverable.jira_label
+                ? html`<span className="tiny-pill" title="Jira label">🏷 ${deliverable.jira_label}</span>`
+                : null}
+              ${labelSync &&
+              labelSync.byDeliverable[deliverable.id] &&
+              labelSync.byDeliverable[deliverable.id].new_count
+                ? html`<button
+                    type="button"
+                    className="tiny-pill jira-new-badge"
+                    title="Jira stories with this label that are not linked yet — click to review"
+                    onClick=${() =>
+                      openDeliverableEdit(deliverable, labelSync.byDeliverable[deliverable.id].new_keys)}
+                  >${labelSync.byDeliverable[deliverable.id].new_count} new</button>`
+                : null}
               ${deliverable.at_risk
                 ? html`<span className=${`risk-badge ${deliverable.risk_level}`}>
                     ${deliverable.risk_level}
@@ -2606,9 +3716,8 @@ function DeliverableRosterPanel({
         <div>
           <h2>Deliverables & milestones</h2>
           <p className="panel-copy">
-            Deliverables are this project's features and enhancements; a milestone is one dated
-            piece of a deliverable that any team can own. Editing opens a dialog, so the timeline
-            above stays what you read.
+            Deliverables are this project's features and enhancements; a milestone is
+            a piece of a deliverable that any team can own.
           </p>
         </div>
         <div className="actions">
@@ -2631,7 +3740,7 @@ function DeliverableRosterPanel({
         ? null
         : html`<div className="help-text">
             Add a team before the first deliverable — open the Teams card at the top of the
-            workspace.
+            release overview.
           </div>`}
 
       ${importOpen
@@ -2658,12 +3767,13 @@ function DeliverableRosterPanel({
               form=${deliverableDraft}
               setForm=${setDeliverableDraft}
               onSave=${submitDeliverableCreate}
-              onCancel=${closeEditor}
+              onCancel=${requestCloseEditor}
               submitting=${submitting}
               onMessage=${onMessage}
               epicKeys=${epicKeys}
               statusFilter=${statusFilter}
               epicTeams=${epicTeams}
+              projectId=${projectId}
             />
           `
         : null}
@@ -2681,12 +3791,16 @@ function DeliverableRosterPanel({
               form=${deliverableDraft}
               setForm=${setDeliverableDraft}
               onSave=${submitDeliverableEdit}
-              onCancel=${closeEditor}
+              onCancel=${requestCloseEditor}
               submitting=${submitting}
               onMessage=${onMessage}
               epicKeys=${epicKeys}
               statusFilter=${statusFilter}
               epicTeams=${epicTeams}
+              projectId=${projectId}
+              autoOpen=${editor.autoOpen}
+              onLinked=${() =>
+                labelSync && labelSync.run({ deliverableId: Number(editingDeliverable.id), force: true })}
             />
           `
         : null}
@@ -2700,7 +3814,7 @@ function DeliverableRosterPanel({
               form=${milestoneDraft}
               setForm=${setMilestoneDraft}
               onSave=${submitMilestoneCreate}
-              onCancel=${closeEditor}
+              onCancel=${requestCloseEditor}
               submitting=${submitting}
               onMessage=${onMessage}
               epicKeys=${epicKeys}
@@ -2719,7 +3833,7 @@ function DeliverableRosterPanel({
               form=${milestoneDraft}
               setForm=${setMilestoneDraft}
               onSave=${submitMilestoneEdit}
-              onCancel=${closeEditor}
+              onCancel=${requestCloseEditor}
               submitting=${submitting}
               onMessage=${onMessage}
               epicKeys=${epicKeys}
@@ -2737,42 +3851,9 @@ function DeliverableRosterPanel({
 // mounting outside the caller's markup keeps the story picker it may host from
 // ever becoming a nested form. A plain div, not a form, for the same reason.
 function EditorModal({ title, subtitle, wide, onClose, children }) {
-  // Esc closes, but only when this modal is the top one: the story picker is
-  // portalled to <body> as well, so a document-level listener would otherwise see
-  // its Esc and dismiss the editor out from under it.
-  useEffect(() => {
-    const onKeyDown = (event) => {
-      if (event.key !== "Escape") return;
-      if (document.querySelector(".jira-modal-backdrop:not(.inline-modal-backdrop)")) return;
-      onClose();
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
-  return createPortal(
-    html`
-    <div
-      className="jira-modal-backdrop inline-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      onClick=${onClose}
-    >
-      <div
-        className=${`jira-modal inline-modal ${wide ? "wide" : ""}`}
-        onClick=${(event) => event.stopPropagation()}
-      >
-        <header className="jira-modal-header">
-          <h3>${title}</h3>
-          <button className="button-secondary" type="button" onClick=${onClose}>Close</button>
-        </header>
-        ${subtitle ? html`<p className="help-text">${subtitle}</p>` : null}
-        ${children}
-      </div>
-    </div>
-  `,
-    document.body
-  );
+  return html`<${SideDrawer} title=${title} subtitle=${subtitle} wide=${wide} onClose=${onClose}>
+    ${children}
+  <//>`;
 }
 
 // The chart's own editor: deliberately narrower than the roster's full form, for
@@ -2801,15 +3882,10 @@ function InlineEditPopover({
               ${STATUS_OPTIONS.map((status) => html`<option key=${status} value=${status}>${humanizeStatus(status)}</option>`) }
             </select>
           </label>
-          <label>
+          <div>
             Progress
-            <input type="number" min="0" max="100" value=${form.progress} onInput=${handleField("progress")} />
-          </label>
-          <${RecalcProgressButton}
-            itemId=${deliverable.id}
-            onProgress=${(value) => setForm((current) => ({ ...current, progress: value }))}
-            onMessage=${onMessage}
-          />
+            <${DeliverableProgress} deliverableId=${deliverable.id} fallback=${deliverable.progress} />
+          </div>
           <label>
             Current start
             <input type="date" value=${form.current_start || ""} onInput=${handleField("current_start")} />
@@ -2834,8 +3910,6 @@ function InlineEditPopover({
           onMessage=${onMessage}
           epicKeys=${epicKeys}
           statusFilter=${statusFilter}
-          onProgressSuggested=${(value) =>
-            setForm((current) => ({ ...current, progress: value }))}
           teams=${teams}
           epicTeams=${epicTeams}
           compact=${true}
@@ -2861,15 +3935,26 @@ function MilestoneEditorModal({
   epicKeys,
   statusFilter,
   epicTeams,
+  projectId,
+  autoOpen,
+  onLinked,
 }) {
   const creating = mode === "create";
+  const setLabel = ({ label, projectKey, from, to }) =>
+    setForm((current) => ({
+      ...current,
+      jira_label: label,
+      jira_label_project_key: projectKey,
+      jira_label_from: from,
+      jira_label_to: to,
+    }));
 
   return html`
     <${EditorModal}
       title=${creating ? `New milestone in “${parentTitle}”` : `Milestone: ${milestone.title}`}
       subtitle=${creating
         ? "A milestone is one dated piece of this deliverable, and any team on the project can own it."
-        : `Part of ${parentTitle || "its deliverable"} — a slip here raises that deliverable's risk, but its progress % stays its own.`}
+        : `Part of ${parentTitle || "its deliverable"} — a slip here raises that deliverable's risk. Progress is calculated from its linked Jira stories.`}
       onClose=${onCancel}
     >
         <${MilestoneForm}
@@ -2895,11 +3980,19 @@ function MilestoneEditorModal({
                 onMessage=${onMessage}
                 epicKeys=${epicKeys}
                 statusFilter=${statusFilter}
-                onProgressSuggested=${(value) =>
-                  setForm((current) => ({ ...current, progress: value }))}
                 teams=${teams}
                 epicTeams=${epicTeams}
                 compact=${true}
+                projectId=${projectId}
+                onLinked=${onLinked}
+                autoOpen=${autoOpen}
+                onSetLabel=${setLabel}
+                labelContext=${{
+                  label: form.jira_label,
+                  projectKey: form.jira_label_project_key,
+                  from: form.jira_label_from,
+                  to: form.jira_label_to,
+                }}
               />
             `}
     <//>
@@ -2923,8 +4016,19 @@ function DeliverableEditorModal({
   epicKeys,
   statusFilter,
   epicTeams,
+  projectId,
+  autoOpen,
+  onLinked,
 }) {
   const creating = mode === "create";
+  const setLabel = ({ label, projectKey, from, to }) =>
+    setForm((current) => ({
+      ...current,
+      jira_label: label,
+      jira_label_project_key: projectKey,
+      jira_label_from: from,
+      jira_label_to: to,
+    }));
 
   return html`
     <${EditorModal}
@@ -2938,6 +4042,8 @@ function DeliverableEditorModal({
           form=${form}
           setForm=${setForm}
           onSubmit=${onSave}
+          formId="deliverable-form"
+          hideActions=${true}
           submitLabel=${creating ? "Create deliverable" : "Save deliverable"}
           submitting=${submitting}
           idPrefix=${creating ? "deliverable-create" : "deliverable-edit"}
@@ -2946,7 +4052,17 @@ function DeliverableEditorModal({
           statusFilter=${statusFilter}
           deliverableId=${creating ? null : deliverableId}
           onMessage=${onMessage}
+          projectId=${projectId}
         />
+        <div className="actions">
+          <button
+            className="button-primary"
+            type="submit"
+            form="deliverable-form"
+            disabled=${submitting}
+            aria-busy=${submitting}
+          >${creating ? "Create deliverable" : "Save deliverable"}</button>
+        </div>
         ${creating
           ? null
           : html`
@@ -2955,11 +4071,19 @@ function DeliverableEditorModal({
                 onMessage=${onMessage}
                 epicKeys=${epicKeys}
                 statusFilter=${statusFilter}
-                onProgressSuggested=${(value) =>
-                  setForm((current) => ({ ...current, progress: value }))}
                 teams=${teams}
                 epicTeams=${epicTeams}
                 compact=${true}
+                projectId=${projectId}
+                onLinked=${onLinked}
+                autoOpen=${autoOpen}
+                onSetLabel=${setLabel}
+                labelContext=${{
+                  label: form.jira_label,
+                  projectKey: form.jira_label_project_key,
+                  from: form.jira_label_from,
+                  to: form.jira_label_to,
+                }}
               />
             `}
     <//>
@@ -3110,7 +4234,12 @@ function GanttRow({
     ? "linear-gradient(120deg, #b91c1c, #dc2626)"
     : deliverable.at_risk
       ? "linear-gradient(120deg, #b45309, #ea580c)"
-      : `linear-gradient(120deg, ${deliverable.team_color}, #0f172a)`;
+      : "linear-gradient(120deg, #166534, #15803d)";
+  const statusClass = deliverable.delayed
+    ? "status-red"
+    : deliverable.at_risk
+      ? "status-amber"
+      : "status-green";
   const milestones = deliverable.milestones || [];
 
   return html`
@@ -3170,7 +4299,7 @@ function GanttRow({
       <div className="timeline-grid">
         <button
           ref=${(node) => { if (node) { barRefs.current[deliverable.id] = node; } }}
-          className=${`task-bar ${deliverable.risk_level} ${isEditing ? "editing" : ""}`}
+          className=${`task-bar ${statusClass} ${isEditing ? "editing" : ""}`}
           style=${{ left: `${left}%`, width: `${width}%`, background: gradient }}
           title=${deliverable.risk_reasons.join(" | ") || "On track"}
           onClick=${() => onOpenInline(deliverable)}
@@ -3213,6 +4342,8 @@ function GanttChart({
 }) {
   const barRefs = useRef({});
   const bodyRef = useRef(null);
+  const shellRef = useRef(null);
+  const [exporting, setExporting] = useState(false);
   const [lines, setLines] = useState([]);
   const [editingDeliverableId, setEditingDeliverableId] = useState("");
   const [inlineForm, setInlineForm] = useState({ status: "planned", progress: 0, current_start: "", current_end: "" });
@@ -3252,7 +4383,7 @@ function GanttChart({
     "--col-width": timeline.unit === "week" ? "56px" : "34px",
   };
 
-  // The release date and every other named date the workspace carries. Each one
+  // The release date and every other named date the project carries. Each one
   // draws a vertical line down the chart body, and a label in the band that sits
   // between the day headings and the first row — the band is reserved space, so a
   // label can never be covered by a deliverable bar. Labels of dates that fall
@@ -3264,7 +4395,7 @@ function GanttChart({
       raw.push({
         id: "release",
         label: `Release ${formatDisplayDate(releaseDate)}`,
-        color: "#0f766e",
+        color: "#1d4ed8",
         date: releaseDate,
       });
     }
@@ -3384,7 +4515,6 @@ function GanttChart({
     }
     onInlineSave(Number(editingDeliverableId), {
       status: inlineForm.status,
-      progress: Number(inlineForm.progress),
       current_start: inlineForm.current_start || null,
       current_end: inlineForm.current_end || null,
     });
@@ -3416,9 +4546,62 @@ function GanttChart({
     return null;
   }, [deliverables, editingMilestoneId]);
 
+  // Downloads the whole chart as an image. The board scrolls sideways, so it is
+  // expanded to its full width for the capture and restored afterwards.
+  const exportImage = async (format) => {
+    const shell = shellRef.current;
+    const board = shell && shell.querySelector(".gantt-board");
+    if (!shell || !board || exporting) return;
+    setExporting(true);
+    const saved = {
+      shellOverflow: shell.style.overflow,
+      shellWidth: shell.style.width,
+      boardOverflow: board.style.overflow,
+    };
+    try {
+      const lib = await import("https://esm.sh/html-to-image@1.11.11");
+      const width = shell.scrollWidth - board.clientWidth + board.scrollWidth;
+      shell.style.overflow = "visible";
+      shell.style.width = `${width}px`;
+      board.style.overflow = "visible";
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const options = {
+        pixelRatio: 2,
+        backgroundColor: "#ffffff",
+        width: shell.scrollWidth,
+        height: shell.scrollHeight,
+        quality: 0.92,
+        filter: (node) => !(node.dataset && node.dataset.exportIgnore),
+      };
+      const dataUrl = format === "jpeg" ? await lib.toJpeg(shell, options) : await lib.toPng(shell, options);
+      const link = document.createElement("a");
+      link.href = dataUrl;
+      link.download = `gantt-chart-${new Date().toISOString().slice(0, 10)}.${format === "jpeg" ? "jpg" : "png"}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      if (onMessage) onMessage(`Gantt chart exported as ${format.toUpperCase()}.`, "success");
+    } catch (error) {
+      console.error("Gantt export failed", error);
+      if (onMessage) onMessage("Could not export the Gantt chart image.", "error");
+    } finally {
+      shell.style.overflow = saved.shellOverflow;
+      shell.style.width = saved.shellWidth;
+      board.style.overflow = saved.boardOverflow;
+      setExporting(false);
+    }
+  };
+
+  const timelineMilestoneBaselineRef = useRef("");
   const openMilestone = (milestone) => {
     setEditingMilestoneId(String(milestone.id));
     setMilestoneForm(milestoneToForm(milestone));
+    timelineMilestoneBaselineRef.current = draftSnapshot(milestoneToForm(milestone));
+  };
+  const requestCloseMilestone = () => {
+    const dirty = draftSnapshot(milestoneForm) !== timelineMilestoneBaselineRef.current;
+    if (dirty && !window.confirm(UNSAVED_MESSAGE)) return;
+    setEditingMilestoneId("");
   };
 
   const saveMilestone = (event) => {
@@ -3429,7 +4612,7 @@ function GanttChart({
   };
 
   return html`
-    <section className="gantt-shell">
+    <section className="gantt-shell" ref=${shellRef}>
       <div className="gantt-toolbar">
         <div>
           <h2>Timeline overview</h2>
@@ -3437,22 +4620,29 @@ function GanttChart({
             Click any deliverable bar — or a milestone diamond — to edit it and link Jira stories
             without leaving the timeline view.
             ${releaseDate
-              ? html`<span>
-                  ${" "}Customer release: ${formatDisplayDate(releaseDate)}.
+              ? html`<br /><span>
+                  Customer release: ${formatDisplayDate(releaseDate)}.
                 </span>`
               : null}
           </p>
+          <div className="risk-key">
+            <div className="legend-pill"><span className="legend-swatch" style=${{ background: "#166534" }}></span>No risk</div>
+            <div className="legend-pill"><span className="legend-swatch" style=${{ background: "#b45309" }}></span>Dependency pressure</div>
+            <div className="legend-pill"><span className="legend-swatch" style=${{ background: "#b91c1c" }}></span>Date slipped</div>
+          </div>
         </div>
-        <div className="risk-key">
-          <div className="legend-pill"><span className="legend-swatch" style=${{ background: "#166534" }}></span>No risk</div>
-          <div className="legend-pill"><span className="legend-swatch" style=${{ background: "#b45309" }}></span>Dependency pressure</div>
-          <div className="legend-pill"><span className="legend-swatch" style=${{ background: "#b91c1c" }}></span>Date slipped</div>
+        <div className="gantt-toolbar-side">
+          <div className="gantt-export" data-export-ignore="true">
+            <span className="gantt-export-label">Export gantt chart</span>
+            <button type="button" className="button-secondary" disabled=${exporting} onClick=${() => exportImage("png")}>PNG</button>
+            <button type="button" className="button-secondary" disabled=${exporting} onClick=${() => exportImage("jpeg")}>JPEG</button>
+          </div>
         </div>
       </div>
 
       <div className="gantt-board" style=${boardStyle}>
         <div className="gantt-header">
-          <div className="task-cell"><strong>Deliverable</strong></div>
+          <div className="task-cell"></div>
           <div className="timeline-header">
             ${timeline.months.map(
               (month) => html`
@@ -3508,6 +4698,7 @@ function GanttChart({
           : null}
 
         <div className="gantt-body" ref=${bodyRef}>
+          <div className="deliverable-heading">Deliverable</div>
           <svg className="dependency-layer">
             ${lines.map(
               (line) => html`
@@ -3577,7 +4768,14 @@ function GanttChart({
               form=${inlineForm}
               setForm=${setInlineForm}
               onSave=${saveInline}
-              onCancel=${() => setEditingDeliverableId("")}
+              onCancel=${() => {
+                const changed =
+                  inlineForm.status !== editingDeliverable.status ||
+                  (inlineForm.current_start || "") !== (editingDeliverable.current_start || "") ||
+                  (inlineForm.current_end || "") !== (editingDeliverable.current_end || "");
+                if (changed && !window.confirm(UNSAVED_MESSAGE)) return;
+                setEditingDeliverableId("");
+              }}
               submitting=${submitting}
               onMessage=${onMessage}
               epicKeys=${epicKeys}
@@ -3597,7 +4795,7 @@ function GanttChart({
               form=${milestoneForm}
               setForm=${setMilestoneForm}
               onSave=${saveMilestone}
-              onCancel=${() => setEditingMilestoneId("")}
+              onCancel=${requestCloseMilestone}
               submitting=${submitting}
               onMessage=${onMessage}
               epicKeys=${epicKeys}
@@ -3614,7 +4812,7 @@ function GanttChart({
 // on the timeline in its own color. The release date keeps its own field above;
 // this is everything else. Writes land immediately, like the team rows in the
 // Jira panel, so a marker moves as soon as its row is saved.
-function TimelineDatesEditor({ projectId, keyDates, onNotify, onChanged }) {
+function TimelineDatesEditor({ projectId, releaseId, keyDates, onNotify, onChanged }) {
   const [editingId, setEditingId] = useState("");
   const [draft, setDraft] = useState(DEFAULT_KEY_DATE);
   const [addDraft, setAddDraft] = useState(DEFAULT_KEY_DATE);
@@ -3672,7 +4870,7 @@ function TimelineDatesEditor({ projectId, keyDates, onNotify, onChanged }) {
     try {
       await api(`/api/projects/${projectId}/key-dates`, {
         method: "POST",
-        body: JSON.stringify(addDraft),
+        body: JSON.stringify({ ...addDraft, release_id: releaseId }),
       });
       onNotify(`Date "${addDraft.name}" added.`, "success");
       setAddDraft(DEFAULT_KEY_DATE);
@@ -3733,7 +4931,7 @@ function TimelineDatesEditor({ projectId, keyDates, onNotify, onChanged }) {
                     disabled=${busy}
                   >Cancel</button>
                   ${rowError.id === keyDate.id
-                    ? html`<div className="team-drawer-row-error">${rowError.message}</div>`
+                    ? html`<div className="side-drawer-row-error">${rowError.message}</div>`
                     : null}
                 </div>
               `;
@@ -3760,7 +4958,7 @@ function TimelineDatesEditor({ projectId, keyDates, onNotify, onChanged }) {
                   >Remove</button>
                 </div>
                 ${rowError.id === keyDate.id
-                  ? html`<div className="team-drawer-row-error">${rowError.message}</div>`
+                  ? html`<div className="side-drawer-row-error">${rowError.message}</div>`
                   : null}
               </div>
             `;
@@ -3799,21 +4997,12 @@ function TimelineDatesEditor({ projectId, keyDates, onNotify, onChanged }) {
   `;
 }
 
-function ProjectSettingsDrawer({
-  project,
-  summary,
-  keyDates,
-  onClose,
-  onNotify,
-  onSaved,
-  onDeleted,
-}) {
+function ProjectSettingsDrawer({ project, summary, onClose, onNotify, onSaved, onDeleted }) {
   const [draft, setDraft] = useState({
     name: project.name,
     description: project.description || "",
     color: project.color,
-    is_example: Boolean(project.is_example),
-    release_date: project.release_date || "",
+    status: project.status || "active",
   });
   const [confirmName, setConfirmName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -3829,15 +5018,9 @@ function ProjectSettingsDrawer({
     try {
       await api(`/api/projects/${project.id}`, {
         method: "PUT",
-        // An empty date box means "no release committed to yet"; the API reads an
-        // explicit null as clearing the field.
-        body: JSON.stringify({
-          ...draft,
-          name: draft.name.trim(),
-          release_date: draft.release_date || null,
-        }),
+        body: JSON.stringify({ ...draft, name: draft.name.trim() }),
       });
-      onNotify(`Workspace "${draft.name.trim()}" updated.`, "success");
+      onNotify(`Project "${draft.name.trim()}" updated.`, "success");
       await onSaved();
       onClose();
     } catch (err) {
@@ -3853,7 +5036,7 @@ function ProjectSettingsDrawer({
     setError("");
     try {
       await api(`/api/projects/${project.id}`, { method: "DELETE" });
-      onNotify(`Workspace "${project.name}" deleted.`, "success");
+      onNotify(`Project "${project.name}" deleted.`, "success");
       await onDeleted();
     } catch (err) {
       setError(err.message);
@@ -3862,29 +5045,41 @@ function ProjectSettingsDrawer({
   };
 
   return html`
-    <div
-      className="team-drawer-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Edit project workspace"
-      onClick=${onClose}
-    >
-      <div className="team-drawer" onClick=${(event) => event.stopPropagation()}>
-        <header className="team-drawer-header">
-          <h2 style=${{ margin: 0 }}>Edit workspace</h2>
-          <button className="button-secondary" type="button" onClick=${onClose}>Close</button>
-        </header>
+    <${SideDrawer} title="Edit project" ariaLabel="Edit project" onClose=${onClose}>
+        ${project.is_example
+          ? html`<${ConvertToActiveSection}
+              project=${project}
+              summary=${summary}
+              onNotify=${onNotify}
+              onDone=${async () => {
+                await onSaved();
+                onClose();
+              }}
+            />`
+          : null}
 
         <form onSubmit=${save}>
           <div className="form-grid">
             <div className="field-wide">
               <label htmlFor="project-edit-name">Project name</label>
-              <input
-                id="project-edit-name"
-                value=${draft.name}
-                onInput=${(event) => setDraft({ ...draft, name: event.target.value })}
-                required
-              />
+              <div className="name-row-inputs">
+                <input
+                  id="project-edit-color"
+                  className="color-swatch"
+                  type="color"
+                  aria-label="Accent color"
+                  title="Accent color"
+                  value=${draft.color}
+                  onInput=${(event) => setDraft({ ...draft, color: event.target.value })}
+                />
+                <input
+                  id="project-edit-name"
+                  value=${draft.name}
+                  onInput=${(event) => setDraft({ ...draft, name: event.target.value })}
+                  required
+                />
+              </div>
+              <span className="help-text">The swatch is this project's accent color.</span>
             </div>
             <div className="field-wide">
               <label htmlFor="project-edit-description">Description</label>
@@ -3897,38 +5092,15 @@ function ProjectSettingsDrawer({
               <span className="help-text">${DESCRIPTION_HINT}</span>
             </div>
             <div className="field-wide">
-              <label htmlFor="project-edit-release-date">Release date</label>
-              <div className="release-row-inputs">
-                <input
-                  id="project-edit-color"
-                  className="color-swatch"
-                  type="color"
-                  aria-label="Accent color"
-                  title="Accent color"
-                  value=${draft.color}
-                  onInput=${(event) => setDraft({ ...draft, color: event.target.value })}
-                />
-                <input
-                  id="project-edit-release-date"
-                  type="date"
-                  value=${draft.release_date}
-                  onInput=${(event) => setDraft({ ...draft, release_date: event.target.value })}
-                />
-              </div>
-              <span className="help-text">The swatch is this workspace's accent color.</span>
-            </div>
-            <div className="field-wide">
-              <label className="checkbox-field" htmlFor="project-edit-is-example">
-                <input
-                  id="project-edit-is-example"
-                  type="checkbox"
-                  checked=${draft.is_example}
-                  onChange=${(event) => setDraft({ ...draft, is_example: event.target.checked })}
-                />
-                This is an example workspace
-              </label>
+              <label>Status</label>
+              <${SegmentedControl}
+                ariaLabel="Project status"
+                value=${draft.status}
+                options=${PROJECT_STATUS_OPTIONS}
+                onChange=${(value) => setDraft({ ...draft, status: value })}
+              />
               <span className="help-text">
-                Moves this workspace between the active and example sections on the landing page.
+                Mark a project inactive when the project is no longer on-going. It moves to the Inactive section of the dashboard and stays viewable.
               </span>
             </div>
           </div>
@@ -3942,17 +5114,10 @@ function ProjectSettingsDrawer({
           </div>
         </form>
 
-        <${TimelineDatesEditor}
-          projectId=${project.id}
-          keyDates=${keyDates}
-          onNotify=${onNotify}
-          onChanged=${onSaved}
-        />
-
         <div className="project-drawer-danger">
           <strong>Danger zone</strong>
           <p className="panel-copy" style=${{ margin: 0 }}>
-            Deleting this workspace also removes ${summary.total_deliverables} deliverable(s), ${summary.total_teams} team(s), and every Jira link on them. This cannot be undone.
+            Deleting this project also removes its releases, ${summary.total_deliverables} deliverable(s), ${summary.total_teams} team(s), and every Jira link on them. This cannot be undone.
           </p>
           <div className="field-wide">
             <label htmlFor="project-delete-confirm">
@@ -3972,12 +5137,315 @@ function ProjectSettingsDrawer({
               type="button"
               onClick=${removeProject}
               disabled=${busy || !canDelete}
-            >Delete workspace</button>
+            >Delete project</button>
           </div>
         </div>
 
-        ${error ? html`<div className="team-drawer-row-error">${error}</div>` : null}
+        ${error ? html`<div className="side-drawer-row-error">${error}</div>` : null}
+    <//>
+  `;
+}
+
+// Create or edit one release. Its timeline dates ride along when editing: key
+// dates belong to a release, so they are managed here rather than per project.
+const RELEASE_STATUS_OPTIONS = [
+  { value: "planned", label: "Planned" },
+  { value: "on_track", label: "On track" },
+  { value: "at_risk", label: "At risk" },
+  { value: "completed", label: "Completed" },
+];
+
+function ReleaseStatusPill({ status }) {
+  const known = RELEASE_STATUS_OPTIONS.find((option) => option.value === status);
+  const value = known ? known.value : "planned";
+  return html`
+    <span className=${`release-status-pill ${value}`}>${known ? known.label : "Planned"}</span>
+  `;
+}
+
+function ReleaseDrawer({ projectId, release, keyDates, onClose, onNotify, onSaved, onDeleted }) {
+  const editing = Boolean(release);
+  const [draft, setDraft] = useState({
+    name: release ? release.name : "",
+    description: release ? release.description || "" : "",
+    release_date: release ? release.release_date || "" : "",
+    status: release ? release.status || "planned" : "planned",
+  });
+  const [confirmName, setConfirmName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const save = async (event) => {
+    event.preventDefault();
+    if (!draft.name.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      const body = JSON.stringify({
+        ...draft,
+        name: draft.name.trim(),
+        // An empty date box clears the date; the API reads an explicit null so.
+        release_date: draft.release_date || null,
+      });
+      const saved = await api(
+        editing ? `/api/releases/${release.id}` : `/api/projects/${projectId}/releases`,
+        { method: editing ? "PUT" : "POST", body }
+      );
+      onNotify(editing ? `Release "${saved.name}" updated.` : `Release "${saved.name}" created.`, "success");
+      await onSaved(saved, !editing);
+      onClose();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/api/releases/${release.id}`, { method: "DELETE" });
+      onNotify(`Release "${release.name}" deleted.`, "success");
+      await onDeleted();
+    } catch (err) {
+      setError(err.message);
+      setBusy(false);
+    }
+  };
+
+  return html`
+    <${SideDrawer} title=${editing ? "Edit release" : "New release"} onClose=${onClose}>
+      <form onSubmit=${save}>
+        <div className="form-grid">
+          <div className="field-wide">
+            <label htmlFor="release-name">Release name</label>
+            <input
+              id="release-name"
+              value=${draft.name}
+              onInput=${(event) => setDraft({ ...draft, name: event.target.value })}
+              placeholder="e.g. 2.0 or Q1 launch"
+              required
+              autoFocus
+            />
+          </div>
+          <div className="field-wide">
+            <label htmlFor="release-date">Release date</label>
+            <input
+              id="release-date"
+              type="date"
+              value=${draft.release_date}
+              onInput=${(event) => setDraft({ ...draft, release_date: event.target.value })}
+            />
+            <span className="help-text">
+              Optional — when this release reaches customers. Drawn as a marker on the timeline.
+            </span>
+          </div>
+          <div className="field-wide">
+            <label>Status</label>
+            <${SegmentedControl}
+              ariaLabel="Release status"
+              value=${draft.status}
+              options=${RELEASE_STATUS_OPTIONS}
+              onChange=${(value) => setDraft({ ...draft, status: value })}
+            />
+          </div>
+          <div className="field-wide">
+            <label htmlFor="release-description">Description</label>
+            <textarea
+              id="release-description"
+              rows="4"
+              value=${draft.description}
+              onInput=${(event) => setDraft({ ...draft, description: event.target.value })}
+            ></textarea>
+            <span className="help-text">${DESCRIPTION_HINT}</span>
+          </div>
+        </div>
+        <div className="actions">
+          <button
+            className="button-primary"
+            type="submit"
+            disabled=${busy || !draft.name.trim()}
+            aria-busy=${busy}
+          >${editing ? "Save changes" : "Create release"}</button>
+        </div>
+      </form>
+
+      ${editing && keyDates
+        ? html`<${TimelineDatesEditor}
+            projectId=${projectId}
+            releaseId=${release.id}
+            keyDates=${keyDates}
+            onNotify=${onNotify}
+            onChanged=${() => onSaved(release, false)}
+          />`
+        : null}
+
+      ${editing
+        ? html`
+            <div className="project-drawer-danger">
+              <strong>Danger zone</strong>
+              <p className="panel-copy" style=${{ margin: 0 }}>
+                Deleting this release also removes its deliverables, milestones, and timeline dates. Teams are kept. This cannot be undone.
+              </p>
+              <div className="field-wide">
+                <label htmlFor="release-delete-confirm">Type “${release.name}” to confirm</label>
+                <input
+                  id="release-delete-confirm"
+                  value=${confirmName}
+                  onInput=${(event) => setConfirmName(event.target.value)}
+                  placeholder=${release.name}
+                  autoComplete="off"
+                />
+              </div>
+              <div className="actions">
+                <button
+                  className="button-danger"
+                  type="button"
+                  onClick=${remove}
+                  disabled=${busy || confirmName.trim() !== release.name}
+                >Delete release</button>
+              </div>
+            </div>
+          `
+        : null}
+
+      ${error ? html`<div className="side-drawer-row-error">${error}</div>` : null}
+    <//>
+  `;
+}
+
+// A project workspace's front door: its releases as cards. Opening one shows that
+// release's timeline.
+function ProjectWorkspaceView({ project, onBack, onOpenRelease, onNotify, onProjectChanged, onProjectDeleted, onReleasesChanged }) {
+  const [releases, setReleases] = useState(null);
+  const [drawer, setDrawer] = useState(null); // "settings" | "new-release"
+
+  const loadReleases = async () => {
+    try {
+      setReleases(await api(`/api/projects/${project.id}/releases`));
+    } catch (error) {
+      onNotify(error.message, "error");
+      setReleases([]);
+    }
+  };
+
+  useEffect(() => {
+    loadReleases();
+  }, [project.id]);
+
+  const inactive = project.status === "inactive";
+
+  return html`
+    <div className="app-shell">
+      <div className="workspace-topbar">
+        <nav className="breadcrumb" aria-label="Breadcrumb">
+          <button className="back-link" type="button" onClick=${onBack}>Dashboard</button>
+          <span className="breadcrumb-sep" aria-hidden="true">›</span>
+          <span className="breadcrumb-current">${project.name}</span>
+        </nav>
       </div>
+
+      <section className="hero">
+        <div className="hero-card" style=${{ "--project-color": project.color }}>
+          <div className="eyebrow">
+            Project
+            ${project.is_example ? html` · <span className="project-example-pill tiny-pill">Example</span>` : null}
+            ${inactive ? html` · <span className="project-inactive-pill tiny-pill">Inactive</span>` : null}
+          </div>
+          <div className="hero-title-row">
+            <h1 className="hero-title">${project.name}</h1>
+            <button
+              className="icon-button"
+              type="button"
+              onClick=${() => setDrawer("settings")}
+              aria-label="Edit project"
+              title="Edit project"
+            ><${PencilIcon} /></button>
+          </div>
+          <p className="hero-copy">
+            <${RichText} text=${project.description || "No description yet."} />
+          </p>
+        </div>
+      </section>
+
+      <section className="project-section">
+        <div className="dashboard-header compact">
+          <div className="project-section-heading">
+            <h2>Releases</h2>
+            <span className="tiny-pill">${releases ? releases.length : "…"}</span>
+          </div>
+          <button className="button-primary" type="button" onClick=${() => setDrawer("new-release")}>
+            + New Release
+          </button>
+        </div>
+        <p className="panel-copy">Select a release to view its timeline, deliverables, and risk.</p>
+        ${releases && releases.length
+          ? html`
+              <div className="table-shell release-table-shell" style=${{ "--project-color": project.color }}>
+                <table className="release-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Release name</th>
+                      <th scope="col">Release date</th>
+                      <th scope="col">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${releases.map(
+                      (release) => html`
+                        <tr
+                          className="release-row"
+                          key=${release.id}
+                          onClick=${() => onOpenRelease(release.id)}
+                        >
+                          <td className="release-cell-name">
+                            <strong>${release.name}</strong>
+                          </td>
+                          <td className="release-cell-date">
+                            ${release.release_date
+                              ? formatReleaseDate(release.release_date)
+                              : html`<span className="help-text">No release date yet</span>`}
+                          </td>
+                          <td className="release-cell-status">
+                            <${ReleaseStatusPill} status=${release.status} />
+                          </td>
+                        </tr>
+                      `
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            `
+          : releases
+            ? html`<div className="empty-state">No releases yet — use “+ New Release” to add one.</div>`
+            : null}
+      </section>
+
+      ${drawer === "settings"
+        ? html`<${ProjectSettingsDrawer}
+            project=${project}
+            summary=${project}
+            onClose=${() => setDrawer(null)}
+            onNotify=${onNotify}
+            onSaved=${onProjectChanged}
+            onDeleted=${onProjectDeleted}
+          />`
+        : null}
+      ${drawer === "new-release"
+        ? html`<${ReleaseDrawer}
+            projectId=${project.id}
+            release=${null}
+            onClose=${() => setDrawer(null)}
+            onNotify=${onNotify}
+            onSaved=${async () => {
+              await loadReleases();
+              await onProjectChanged();
+              if (onReleasesChanged) onReleasesChanged();
+            }}
+            onDeleted=${async () => {}}
+          />`
+        : null}
     </div>
   `;
 }
@@ -4060,60 +5528,76 @@ function DeliverableTable({ deliverables }) {
   `;
 }
 
-function WorkspaceView({
+function ReleaseOverviewView({
   dashboard,
   onBack,
+  onDashboard,
+  onSwitchRelease,
+  onReleaseDeleted,
   csvFile,
   setCsvFile,
   onCsvSubmit,
   deliverableActions,
   milestoneActions,
   onNotify,
-  onWorkspaceRefresh,
-  onProjectDeleted,
+  onProjectRefresh,
   submitting,
 }) {
   const teams = dashboard.teams;
   const deliverables = dashboard.deliverables;
   const keyDates = dashboard.key_dates || [];
-  const [projectDrawerOpen, setProjectDrawerOpen] = useState(false);
+  const release = dashboard.release;
+  const [drawer, setDrawer] = useState(null); // "release"
   // Epic keys come from the Jira panel's load; the pickers use them for the
   // "From linked epics" tab. The same load reports which team each epic belongs
   // to, which is how a deliverable's stories get bucketed by team.
   const [epicKeys, setEpicKeys] = useState([]);
   const [epicTeams, setEpicTeams] = useState({});
   const statusFilter = useJiraStatusFilter(dashboard.project.id);
+  const labelSync = useLabelSync(dashboard.project.id, onNotify);
 
   return html`
     <div className="app-shell">
       <div className="workspace-topbar">
-        <button className="back-link" type="button" onClick=${onBack}>
-          <${BackArrowIcon} />
-          Back to projects
-        </button>
+        <nav className="breadcrumb" aria-label="Breadcrumb">
+          <button className="back-link" type="button" onClick=${onDashboard}>Dashboard</button>
+          <span className="breadcrumb-sep" aria-hidden="true">›</span>
+          <button className="back-link" type="button" onClick=${onBack}>${dashboard.project.name}</button>
+          <span className="breadcrumb-sep" aria-hidden="true">›</span>
+          <select
+            className="release-switcher-select"
+            value=${release.id}
+            onChange=${(event) => onSwitchRelease(Number(event.target.value))}
+            aria-label="Switch release"
+          >
+            ${dashboard.releases.map(
+              (item) => html`<option key=${item.id} value=${item.id}>${item.name}</option>`
+            )}
+          </select>
+        </nav>
       </div>
 
       <section className="hero">
         <div className="hero-card">
-          <div className="eyebrow">Project workspace</div>
+          <div className="eyebrow">Release overview</div>
           <div className="hero-title-row">
             <h1 className="hero-title">${dashboard.project.name}</h1>
-            <button
-              className="icon-button"
-              type="button"
-              onClick=${() => setProjectDrawerOpen(true)}
-              aria-label="Edit project workspace"
-              title="Edit workspace"
-            ><${PencilIcon} /></button>
           </div>
           <p className="hero-copy">
             <${RichText} text=${dashboard.project.description || "No description yet."} />
           </p>
-          ${dashboard.project.release_date
-            ? html`<p className="hero-release">
-                Release · ${formatReleaseDate(dashboard.project.release_date)}
-              </p>`
-            : null}
+          <p className="hero-release">
+            ${release.name}
+            ${release.release_date ? ` · ${formatReleaseDate(release.release_date)}` : " · no release date yet"}
+            ${" "}<${ReleaseStatusPill} status=${release.status} />
+            <button
+              className="icon-button"
+              type="button"
+              onClick=${() => setDrawer("release")}
+              aria-label="Edit release"
+              title="Edit release"
+            ><${PencilIcon} /></button>
+          </p>
           <div className="hero-stats">
             <${SummaryCard}
               label="Teams"
@@ -4147,7 +5631,7 @@ function WorkspaceView({
         <${GanttChart}
           teams=${teams}
           deliverables=${deliverables}
-          releaseDate=${dashboard.project.release_date || ""}
+          releaseDate=${release.release_date || ""}
           keyDates=${keyDates}
           onInlineSave=${deliverableActions.update}
           onMilestoneSave=${milestoneActions.update}
@@ -4169,7 +5653,9 @@ function WorkspaceView({
           setEpicKeys(keys);
           setEpicTeams(teamsByEpic);
         }}
-        onTeamsChanged=${onWorkspaceRefresh}
+        onTeamsChanged=${onProjectRefresh}
+        onCheckLabels=${() => labelSync.run({ force: true, announce: true })}
+        checkingLabels=${labelSync.checking}
       />
 
       <section className="workspace-panels">
@@ -4186,32 +5672,244 @@ function WorkspaceView({
           csvFile=${csvFile}
           setCsvFile=${setCsvFile}
           onCsvSubmit=${onCsvSubmit}
+          projectId=${dashboard.project.id}
+          labelSync=${labelSync}
         />
       </section>
 
-      ${projectDrawerOpen
-        ? html`
-            <${ProjectSettingsDrawer}
-              project=${dashboard.project}
-              summary=${dashboard.summary}
-              keyDates=${keyDates}
-              onClose=${() => setProjectDrawerOpen(false)}
-              onNotify=${onNotify}
-              onSaved=${onWorkspaceRefresh}
-              onDeleted=${onProjectDeleted}
-            />
-          `
+      ${drawer === "release"
+        ? html`<${ReleaseDrawer}
+            projectId=${dashboard.project.id}
+            release=${release}
+            keyDates=${keyDates}
+            onClose=${() => setDrawer(null)}
+            onNotify=${onNotify}
+            onSaved=${onProjectRefresh}
+            onDeleted=${onReleaseDeleted}
+          />`
         : null}
+    </div>
+  `;
+}
+
+const projectWorkspacePath = (projectId) => `/w/${projectId}`;
+const releasePath = (projectId, releaseId) => `/w/${projectId}/r/${releaseId}`;
+
+function parseRoute() {
+  const match = window.location.hash.replace(/^#/, "").match(/^\/w\/(\d+)(?:\/r\/(\d+))?\/?$/);
+  if (!match) return { projectId: null, releaseId: null };
+  return { projectId: Number(match[1]), releaseId: match[2] ? Number(match[2]) : null };
+}
+
+function navigate(path, replace = false) {
+  const target = `#${path}`;
+  if (window.location.hash === target || (path === "/" && !window.location.hash)) return;
+  if (replace) {
+    window.history.replaceState(null, "", target);
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+  } else {
+    window.location.hash = target;
+  }
+}
+
+function AppSidebar({
+  projects,
+  selectedProjectId,
+  onOpenProject,
+  onGoDashboard,
+  onCollapse,
+  focusGroup,
+  onFocusHandled,
+}) {
+  const [query, setQuery] = useState("");
+  // Session-only, like the rest of the sidebar state: titles of groups the user closed.
+  const [closedGroups, setClosedGroups] = useState(() => {
+    const all = ["Active", "Inactive", "Example"];
+    return new Set(focusGroup ? all.filter((title) => title !== focusGroup) : ["Inactive"]);
+  });
+  const navRef = useRef(null);
+  // A dashboard category was clicked: show only that group open, with no search filtering it.
+  useEffect(() => {
+    if (!focusGroup) return;
+    setQuery("");
+    setClosedGroups(new Set(["Active", "Inactive", "Example"].filter((title) => title !== focusGroup)));
+    const frame = requestAnimationFrame(() => {
+      navRef.current
+        ?.querySelector(`[data-group="${focusGroup}"]`)
+        ?.scrollIntoView({ block: "start" });
+      onFocusHandled?.();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusGroup]);
+  const toggleGroup = (title, open) =>
+    setClosedGroups((current) => {
+      if (current.has(title) === !open) return current;
+      const next = new Set(current);
+      if (open) next.delete(title);
+      else next.add(title);
+      return next;
+    });
+  const needle = query.trim().toLowerCase();
+  const matching = needle
+    ? projects.filter((project) => project.name.toLowerCase().includes(needle))
+    : projects;
+  const { activeProjects, exampleProjects, inactiveProjects } = groupProjects(matching);
+
+  const renderProject = (project) => {
+    const current = project.id === selectedProjectId;
+    return html`
+      <li key=${project.id}>
+        <button
+          type="button"
+          className=${`sidebar-item ${current ? "current" : ""}`}
+          aria-current=${current ? "page" : undefined}
+          onClick=${() => onOpenProject(project.id)}
+        >
+          <span className="project-dot" style=${{ "--project-color": project.color }}></span>
+          <span className="sidebar-item-label">${project.name}</span>
+        </button>
+      </li>
+    `;
+  };
+
+  // An active search keeps every group open so a match is never hidden.
+  const renderGroup = (title, list) =>
+    list.length
+      ? html`
+          <details
+            className="sidebar-group"
+            data-group=${title}
+            open=${Boolean(needle) || !closedGroups.has(title)}
+            onToggle=${(event) => {
+              if (!needle) toggleGroup(title, event.currentTarget.open);
+            }}
+          >
+            <summary className="sidebar-group-title">${title} (${list.length})</summary>
+            <ul>${list.map(renderProject)}</ul>
+          </details>
+        `
+      : null;
+
+  return html`
+    <aside className="app-sidebar" aria-label="Projects">
+      <div className="sidebar-head">
+        <button
+          type="button"
+          className=${`sidebar-item sidebar-dashboard ${selectedProjectId ? "" : "current"}`}
+          aria-current=${selectedProjectId ? undefined : "page"}
+          onClick=${onGoDashboard}
+        >
+          <svg className="sidebar-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M3 10.5 12 3l9 7.5" />
+            <path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5" />
+          </svg>
+          <span className="sidebar-item-label">Dashboard</span>
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          onClick=${onCollapse}
+          aria-label="Collapse sidebar"
+          title="Collapse sidebar"
+        >«</button>
+      </div>
+      <input
+        type="search"
+        className="sidebar-search"
+        placeholder="Search projects"
+        aria-label="Search projects"
+        value=${query}
+        onInput=${(event) => setQuery(event.target.value)}
+      />
+      <nav className="sidebar-scroll" ref=${navRef}>
+        ${renderGroup("Active", activeProjects)}
+        ${renderGroup("Inactive", inactiveProjects)}
+        ${renderGroup("Example", exampleProjects)}
+        ${matching.length ? null : html`<p className="help-text">No matching projects.</p>`}
+      </nav>
+    </aside>
+  `;
+}
+
+// Cmd/Ctrl+K jump. Lists workspaces plus the open workspace's releases; no
+// recents or ordering by use, since there is no per-user data separation.
+function CommandPalette({ items, onPick, onClose }) {
+  const [query, setQuery] = useState("");
+  const [index, setIndex] = useState(0);
+  const needle = query.trim().toLowerCase();
+  const results = (needle ? items.filter((item) => item.label.toLowerCase().includes(needle)) : items).slice(0, 50);
+  const active = Math.min(index, Math.max(results.length - 1, 0));
+
+  const onKeyDown = (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      onClose();
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setIndex(Math.min(active + 1, results.length - 1));
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setIndex(Math.max(active - 1, 0));
+    } else if (event.key === "Enter" && results[active]) {
+      event.preventDefault();
+      onPick(results[active]);
+    }
+  };
+
+  return html`
+    <div className="palette-backdrop" onClick=${onClose}>
+      <div className="palette" role="dialog" aria-label="Jump to" onClick=${(event) => event.stopPropagation()}>
+        <input
+          autoFocus
+          className="palette-input"
+          placeholder="Jump to a project or release…"
+          value=${query}
+          onInput=${(event) => { setQuery(event.target.value); setIndex(0); }}
+          onKeyDown=${onKeyDown}
+        />
+        <ul className="palette-list">
+          ${results.map(
+            (item, position) => html`
+              <li key=${item.key}>
+                <button
+                  type="button"
+                  className=${`palette-item ${position === active ? "active" : ""}`}
+                  onMouseEnter=${() => setIndex(position)}
+                  onClick=${() => onPick(item)}
+                >
+                  <span>${item.label}</span>
+                  <span className="help-text">${item.kind}</span>
+                </button>
+              </li>
+            `
+          )}
+          ${results.length ? null : html`<li className="help-text palette-empty">No matches.</li>`}
+        </ul>
+      </div>
     </div>
   `;
 }
 
 function App() {
   const [projects, setProjects] = useState([]);
+  // Session-only UI state (decisions 2 and 5): never written to storage.
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 820);
+  // Category ("Active" | "Inactive" | "Example") the dashboard asked the sidebar to show.
+  const [sidebarFocus, setSidebarFocus] = useState(null);
+  const showCategory = (category) => {
+    setSidebarFocus(category);
+    setSidebarOpen(true);
+  };
+  const [sidebarReleases, setSidebarReleases] = useState([]);
+  const [releasesVersion, setReleasesVersion] = useState(0);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState(null);
+  // null until a release is chosen: a project workspace opens on its release list first.
+  const [selectedReleaseId, setSelectedReleaseId] = useState(null);
   const [dashboard, setDashboard] = useState(null);
 
-  const [projectForm, setProjectForm] = useState(DEFAULT_PROJECT);
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [convertTarget, setConvertTarget] = useState(null);
   const [csvFile, setCsvFile] = useState(null);
 
   // One transient toast. `id` is monotonic so a fresh message restarts the fade
@@ -4253,24 +5951,84 @@ function App() {
     return data;
   };
 
-  const loadDashboard = async (projectId) => {
-    const data = await api(`/api/projects/${projectId}/dashboard`);
+  const loadDashboard = async (projectId, releaseId) => {
+    const data = await api(`/api/projects/${projectId}/dashboard?release_id=${releaseId}`);
     setDashboard(data);
     return data;
   };
 
-  const refreshWorkspace = async () => {
+  const bumpReleases = () => setReleasesVersion((value) => value + 1);
+
+  // Sidebar release list for the open workspace; reloaded whenever releases change.
+  useEffect(() => {
+    if (!selectedProjectId) {
+      setSidebarReleases([]);
+      return undefined;
+    }
+    let stale = false;
+    api(`/api/projects/${selectedProjectId}/releases`)
+      .then((data) => {
+        if (stale) return;
+        setSidebarReleases(data);
+      })
+      .catch(() => {});
+    return () => { stale = true; };
+  }, [selectedProjectId, releasesVersion]);
+
+  useEffect(() => {
+    const onKey = (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const paletteItems = [
+    { key: "dash", kind: "Dashboard", label: "Dashboard", path: "/" },
+    ...projects.map((project) => ({
+      key: `p${project.id}`,
+      kind: "Project",
+      label: project.name,
+      path: projectWorkspacePath(project.id),
+    })),
+    ...sidebarReleases.map((release) => ({
+      key: `r${release.id}`,
+      kind: "Release",
+      label: release.name,
+      path: releasePath(selectedProjectId, release.id),
+    })),
+  ];
+
+  const refreshProject = async () => {
     if (!selectedProjectId) {
       return;
     }
-    await Promise.all([loadProjects(), loadDashboard(selectedProjectId)]);
+    bumpReleases();
+    await Promise.all([
+      loadProjects(),
+      selectedReleaseId ? loadDashboard(selectedProjectId, selectedReleaseId) : null,
+    ]);
   };
+
+  // Deliverable progress is computed server-side from linked stories, so reload
+  // the project whenever links change.
+  const refreshProjectRef = useRef(refreshProject);
+  refreshProjectRef.current = refreshProject;
+  useEffect(() => {
+    const onLinksChanged = () => refreshProjectRef.current();
+    window.addEventListener("work-item-links-changed", onLinksChanged);
+    return () => window.removeEventListener("work-item-links-changed", onLinksChanged);
+  }, []);
 
   useEffect(() => {
     (async () => {
       setLoading(true);
       try {
         await loadProjects();
+        await applyRoute(parseRoute());
       } catch (error) {
         notify(error.message, "error");
       } finally {
@@ -4279,46 +6037,93 @@ function App() {
     })();
   }, []);
 
-  const goToPortfolio = () => {
-    setSelectedProjectId(null);
-    setDashboard(null);
-  };
+  // Routing: the URL hash is the source of truth (#/w/:id, #/w/:id/r/:releaseId).
+  // Handlers only change the hash; applyRoute mirrors it into state. Hash routing
+  // needs no server change and gives links, refresh and back/forward for free.
+  const routeSeq = useRef(0);
 
-  const handleProjectDeleted = async () => {
-    goToPortfolio();
-    await loadProjects();
-  };
-
-  const openProject = async (projectId) => {
+  const applyRoute = async (route) => {
+    routeSeq.current += 1;
+    const seq = routeSeq.current;
+    setSelectedProjectId(route.projectId);
+    if (!route.projectId || !route.releaseId) {
+      setSelectedReleaseId(null);
+      setDashboard(null);
+      return;
+    }
     setLoading(true);
     try {
-      await loadDashboard(projectId);
-      setSelectedProjectId(projectId);
+      const data = await api(`/api/projects/${route.projectId}/dashboard?release_id=${route.releaseId}`);
+      if (seq !== routeSeq.current) return;
+      setDashboard(data);
+      setSelectedReleaseId(route.releaseId);
     } catch (error) {
+      if (seq !== routeSeq.current) return;
       notify(error.message, "error");
+      setSelectedReleaseId(null);
+      setDashboard(null);
+      navigate(projectWorkspacePath(route.projectId), true);
     } finally {
       setLoading(false);
     }
   };
 
-  const handleCreateProject = async (event) => {
-    event.preventDefault();
+  useEffect(() => {
+    let lastHash = window.location.hash;
+    const onHashChange = () => {
+      const nextHash = window.location.hash;
+      if (nextHash === lastHash) return;
+      if (unsavedGuard.dirty) {
+        if (!window.confirm(UNSAVED_MESSAGE)) {
+          // A hash change can't be cancelled; put the old URL back without
+          // firing another event, and keep the editor and its edits.
+          window.history.replaceState(null, "", window.location.pathname + window.location.search + lastHash);
+          return;
+        }
+        const discard = unsavedGuard.discard;
+        unsavedGuard.dirty = false;
+        if (discard) discard();
+      }
+      lastHash = nextHash;
+      applyRoute(parseRoute());
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  const handleProjectDeleted = async () => {
+    navigate("/");
+    await loadProjects();
+  };
+
+  const openProject = (projectId) => navigate(projectWorkspacePath(projectId));
+
+  const openRelease = (releaseId, projectId = selectedProjectId) =>
+    navigate(releasePath(projectId, releaseId));
+
+  const handleReleaseDeleted = async () => {
+    navigate(projectWorkspacePath(selectedProjectId));
+    bumpReleases();
+    await loadProjects();
+  };
+
+  // Resolves true when the project was created, so the drawer stays open (with
+  // the typed values) on failure.
+  const handleCreateProject = async (payload) => {
     setSubmitting(true);
     try {
       const project = await api("/api/projects", {
         method: "POST",
-        // An empty date box is "no release date yet", not an invalid date.
-        body: JSON.stringify({
-          ...projectForm,
-          release_date: projectForm.release_date || null,
-        }),
+        body: JSON.stringify(payload),
       });
-      setProjectForm(DEFAULT_PROJECT);
       await loadProjects();
-      notify("Project onboarded.", "success");
-      await openProject(project.id);
+      setNewProjectOpen(false);
+      notify("Project created.", "success");
+      openProject(project.id);
+      return true;
     } catch (error) {
       notify(error.message, "error");
+      return false;
     } finally {
       setSubmitting(false);
     }
@@ -4331,7 +6136,7 @@ function App() {
     try {
       await api(path, payload === null ? { method } : { method, body: JSON.stringify(payload) });
       notify(message, "success");
-      await refreshWorkspace();
+      await refreshProject();
       return true;
     } catch (error) {
       notify(error.message, "error");
@@ -4346,7 +6151,8 @@ function App() {
       runRequest(
         `/api/projects/${selectedProjectId}/deliverables`,
         "POST",
-        payload,
+        { ...payload, release_id: selectedReleaseId },
+        
         "Deliverable created."
       ),
     update: (deliverableId, payload) =>
@@ -4393,7 +6199,7 @@ function App() {
     try {
       const formData = new FormData();
       formData.append("file", csvFile);
-      const result = await api(`/api/projects/${selectedProjectId}/import/csv`, {
+      const result = await api(`/api/projects/${selectedProjectId}/import/csv?release_id=${selectedReleaseId}`, {
         method: "POST",
         body: formData,
       });
@@ -4403,7 +6209,7 @@ function App() {
           (result.errors.length ? `. ${result.errors.length} warning(s) logged.` : "."),
         result.errors.length ? "error" : "success"
       );
-      await refreshWorkspace();
+      await refreshProject();
     } catch (error) {
       notify(error.message, "error");
     } finally {
@@ -4412,7 +6218,7 @@ function App() {
   };
 
   if (loading && !selectedProjectId) {
-    return html`<${LoadingShell} copy="Loading project portfolio" />`;
+    return html`<${LoadingShell} copy="Loading dashboard" />`;
   }
 
   return html`
@@ -4428,32 +6234,91 @@ function App() {
             >${toast.text}</div>
           `
         : null}
-      ${selectedProjectId && dashboard
+      <div className=${`shell-layout ${sidebarOpen ? "" : "sidebar-collapsed"}`}>
+      ${sidebarOpen
+        ? html`<${AppSidebar}
+            projects=${projects}
+            selectedProjectId=${selectedProjectId}
+            onOpenProject=${(id) => { openProject(id); if (window.innerWidth <= 820) setSidebarOpen(false); }}
+            onGoDashboard=${() => navigate("/")}
+            onCollapse=${() => setSidebarOpen(false)}
+            focusGroup=${sidebarFocus}
+            onFocusHandled=${() => setSidebarFocus(null)}
+          />`
+        : html`<button
+            type="button"
+            className="sidebar-expand"
+            onClick=${() => setSidebarOpen(true)}
+            aria-label="Open sidebar"
+            title="Open sidebar"
+          >»</button>`}
+      <main className="shell-main">
+      ${selectedProjectId && selectedReleaseId && dashboard
         ? html`
-            <${WorkspaceView}
+            <${ReleaseOverviewView}
               dashboard=${dashboard}
-              onBack=${goToPortfolio}
+              onBack=${() => navigate(projectWorkspacePath(selectedProjectId))}
+              onDashboard=${() => navigate("/")}
+              onSwitchRelease=${openRelease}
+              onReleaseDeleted=${handleReleaseDeleted}
               csvFile=${csvFile}
               setCsvFile=${setCsvFile}
               onCsvSubmit=${handleCsvSubmit}
               deliverableActions=${deliverableActions}
               milestoneActions=${milestoneActions}
               onNotify=${notify}
-              onWorkspaceRefresh=${refreshWorkspace}
-              onProjectDeleted=${handleProjectDeleted}
+              onProjectRefresh=${refreshProject}
               submitting=${submitting}
             />
           `
-        : html`
-            <${LandingView}
-              projects=${projects}
-              onOpenProject=${openProject}
-              projectForm=${projectForm}
-              setProjectForm=${setProjectForm}
-              onCreateProject=${handleCreateProject}
-              submitting=${submitting}
-            />
-          `}
+        : selectedProjectId && projects.some((item) => item.id === selectedProjectId)
+          ? html`
+              <${ProjectWorkspaceView}
+                project=${projects.find((item) => item.id === selectedProjectId)}
+                onBack=${() => navigate("/")}
+                onOpenRelease=${openRelease}
+                onNotify=${notify}
+                onProjectChanged=${loadProjects}
+                onProjectDeleted=${handleProjectDeleted}
+                onReleasesChanged=${bumpReleases}
+              />
+            `
+          : html`
+              <${DashboardView}
+                projects=${projects}
+                onOpenProject=${openProject}
+                onNewProject=${() => setNewProjectOpen(true)}
+                onConvert=${setConvertTarget}
+                onShowCategory=${showCategory}
+              />
+            `}
+      </main>
+      </div>
+      ${paletteOpen
+        ? html`<${CommandPalette}
+            items=${paletteItems}
+            onClose=${() => setPaletteOpen(false)}
+            onPick=${(item) => { setPaletteOpen(false); navigate(item.path); }}
+          />`
+        : null}
+      ${newProjectOpen
+        ? html`<${NewProjectDrawer}
+            onClose=${() => setNewProjectOpen(false)}
+            onCreate=${handleCreateProject}
+            submitting=${submitting}
+          />`
+        : null}
+      ${convertTarget
+        ? html`<${ConvertExampleDrawer}
+            project=${convertTarget}
+            onClose=${() => setConvertTarget(null)}
+            onNotify=${notify}
+            onDone=${async () => {
+              setConvertTarget(null);
+              await loadProjects();
+            }}
+          />`
+        : null}
     </>
   `;
 }

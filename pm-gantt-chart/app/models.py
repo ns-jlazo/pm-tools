@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional
 
 from sqlalchemy import (
@@ -51,8 +51,22 @@ class Project(Base):
     )
     # When the software reaches customers. Optional: most workspaces are onboarded
     # before a release is committed to.
+    # Legacy single release date, kept only so the release migration can seed the
+    # first Release from it. The UI reads Release.release_date instead.
     release_date: Mapped[Optional[Date]] = mapped_column(Date)
+    # UTC creation time. Rows that predate the column were backfilled with the
+    # moment the migration ran (see `_migrate_created_at`).
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+    # "active" or "inactive" — inactive workspaces are projects no longer under way.
+    status: Mapped[str] = mapped_column(
+        String(20), default="active", nullable=False, server_default=text("'active'")
+    )
 
+    releases: Mapped[List["Release"]] = relationship(
+        "Release", back_populates="project", cascade="all, delete-orphan"
+    )
     teams: Mapped[List["Team"]] = relationship(
         "Team", back_populates="project", cascade="all, delete-orphan"
     )
@@ -61,6 +75,35 @@ class Project(Base):
     )
     key_dates: Mapped[List["ProjectKeyDate"]] = relationship(
         "ProjectKeyDate", back_populates="project", cascade="all, delete-orphan"
+    )
+
+
+class Release(Base):
+    """One release of a workspace; owns its own deliverables and key dates."""
+
+    __tablename__ = "releases"
+    __table_args__ = (
+        UniqueConstraint("project_id", "name", name="uq_release_project_name"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    release_date: Mapped[Optional[Date]] = mapped_column(Date)
+    # planned | on_track | at_risk | completed
+    status: Mapped[str] = mapped_column(
+        String(20), default="planned", nullable=False, server_default=text("'planned'")
+    )
+
+    project: Mapped[Project] = relationship("Project", back_populates="releases")
+    deliverables: Mapped[List["Deliverable"]] = relationship(
+        "Deliverable", back_populates="release", cascade="all, delete-orphan"
+    )
+    key_dates: Mapped[List["ProjectKeyDate"]] = relationship(
+        "ProjectKeyDate", back_populates="release", cascade="all, delete-orphan"
     )
 
 
@@ -82,7 +125,14 @@ class ProjectKeyDate(Base):
     # `event_date`, not `date`, so the column never reads as `datetime.date`.
     event_date: Mapped[Date] = mapped_column(Date, nullable=False)
 
+    release_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("releases.id", ondelete="CASCADE")
+    )
+
     project: Mapped[Project] = relationship("Project", back_populates="key_dates")
+    release: Mapped[Optional[Release]] = relationship(
+        "Release", back_populates="key_dates"
+    )
 
 
 class Team(Base):
@@ -146,8 +196,21 @@ class Deliverable(Base):
     current_end: Mapped[Optional[Date]] = mapped_column(Date)
     status: Mapped[str] = mapped_column(String(30), default="planned", nullable=False)
     progress: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # Jira label that tags this deliverable's stories, plus the optional project
+    # and date window it was searched with. One label per deliverable.
+    jira_label: Mapped[Optional[str]] = mapped_column(String(100))
+    jira_label_project_key: Mapped[Optional[str]] = mapped_column(String(50))
+    jira_label_from: Mapped[Optional[Date]] = mapped_column(Date)
+    jira_label_to: Mapped[Optional[Date]] = mapped_column(Date)
+
+    release_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("releases.id", ondelete="CASCADE")
+    )
 
     project: Mapped[Project] = relationship("Project", back_populates="deliverables")
+    release: Mapped[Optional[Release]] = relationship(
+        "Release", back_populates="deliverables"
+    )
     team: Mapped[Team] = relationship("Team", back_populates="deliverables")
     outgoing_links: Mapped[List[DeliverableDependency]] = relationship(
         "DeliverableDependency",
