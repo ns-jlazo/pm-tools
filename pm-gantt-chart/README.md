@@ -65,3 +65,7 @@ title,team,description,planned_start,planned_end,current_start,current_end,statu
 
 `dependencies` accepts deliverable titles separated by commas or pipes. The CSV
 headers are unchanged by the deliverables rename.
+
+## Releasing
+
+See [RELEASING.md](RELEASING.md) for the GitHub Actions release workflow (self-hosted runner, DB backup and rollback).
